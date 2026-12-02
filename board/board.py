@@ -109,6 +109,11 @@ def fig(p: str) -> str:
     return f'<img src="/raw/{e(p)}" alt="">'
 
 
+def texty(t) -> str:
+    """Like plain(), but keeps \\( \\) so the page can render the maths."""
+    return html.unescape(re.sub(r"<[^>]+>", "", str(t)))
+
+
 def plain(t) -> str:
     return html.unescape(re.sub(r"<[^>]+>", "", str(t))).replace("\\(", "").replace("\\)", "")
 
@@ -424,7 +429,7 @@ def audit_findings(ids: set[str], cites: dict) -> list[dict]:
                             if len(cs) <= 3:
                                 for c in cs - direct:
                                     via.setdefault(c, k)
-                    out.append(dict(audit=rel(a), part=int(sec[1]), sev=cur["sev"], label=cur["label"], num=cur["num"], summary=cur["summary"], body=cur["text"], cards=sorted(direct), via=via))
+                    out.append(dict(audit=rel(a), part=int(sec[1]), sev=cur["sev"], label=cur["label"], alt=cur["alt"], num=cur["num"], summary=cur["summary"], body=cur["text"], cards=sorted(direct), via=via))
             for ln in sec[2].splitlines():
                 if ln.startswith("#"):
                     close(); cur = None
@@ -435,10 +440,11 @@ def audit_findings(ids: set[str], cites: dict) -> list[dict]:
                 if m and sev:
                     close()
                     rank[sev] = rank.get(sev, 0) + 1
-                    label = m[3] or f"{sev[0].upper()}{rank[sev]}"      # numbered lists: H1, M2 by severity
                     num = int(m[1]) if m[1] else None
+                    alt = f"{sev[0].upper()}{rank[sev]}"                  # letter + count within the severity
+                    label = m[3] or (f"{sev[0].upper()}{num}" if num else alt)   # an older numbered list: letter + item number
                     summ = re.sub(r"[`*]", "", m[2] or m[4]).strip().rstrip(".")
-                    cur = dict(sev=sev, label=label, num=num, summary=summ, text=ln[m.end():])
+                    cur = dict(sev=sev, label=label, alt=alt, num=num, summary=summ, text=ln[m.end():])
                 elif cur:
                     cur["text"] += "\n" + ln
             close()
@@ -455,6 +461,13 @@ def trails_cached(doc) -> dict:
     return _TRAILS[1]
 
 
+def choice_text(d) -> str:
+    """The choice in words: a bare option key ('d') becomes 'd: <that option's label>'."""
+    ch = plain(str(d.get("choice", "") or "")).strip()
+    opt = next((o for o in d.get("options") or [] if str(o.get("key")) == ch), None)
+    return f'{ch}: {plain(opt.get("label", ""))}' if opt else ch
+
+
 def card_trails(doc) -> dict:
     """card id -> what became of it: title, status, choice, the code citing it, the tests, the parts that built it,
     the audit findings that touch it, the deferred items that revisit it, and the cards that depend on it."""
@@ -465,8 +478,10 @@ def card_trails(doc) -> dict:
     for d in cards:
         cs = cites.get(d["id"], {})
         is_test = lambda f: bool(re.search(r"(^|/)tests?/|(^|/)test_|_test\.", f))
-        T[d["id"]] = dict(title=plain(d["title"]), status=d.get("status", "open"), choice=plain(str(d.get("choice", ""))),
-                          why=plain(d.get("why", ""))[:260], depends=d.get("depends", []), by=[],
+        T[d["id"]] = dict(title=plain(d["title"]), status=d.get("status", "open"), choice=choice_text(d),
+                          question=texty(d.get("question", "")), rec_why=texty(d.get("rec_why", "")),
+                          options=[[str(o.get("key", "")), str(o.get("label", "")), str(o.get("what", ""))] for o in d.get("options") or []], rec=str(d.get("rec", "")),
+                          why=texty(d.get("why", "")), depends=d.get("depends", []), by=[],
                           code=[[f, s] for f, s in cs.items() if not is_test(f)], tests=sorted(f for f in cs if is_test(f)),
                           parts=[], audit=[], later=[], explain=[[plain(t), u] for t, u in d.get("links", []) if is_explainer(u)])
     for d in cards:
@@ -481,7 +496,11 @@ def card_trails(doc) -> dict:
             for i in c:
                 if i in T:
                     T[i]["parts"].append([w["title"], k, part_state(w, k)])
-    for f in audit_findings(ids, cites):
+    allf = audit_findings(ids, cites)
+    for w in work():
+        if w.get("audit"):
+            audit_data(w, allf, doc)                      # sets each finding's outcome
+    for f in allf:
         for c in f["cards"]:
             T[c]["audit"].append(dict(f, how="named"))
         for c, k in f["via"].items():
@@ -491,8 +510,8 @@ def card_trails(doc) -> dict:
         for c in set(CARD.findall(text)) & ids:
             T[c]["later"].append([bool(done), text[:160]])
     for t in T.values():
-        t["audit"] = [{k: v for k, v in a.items() if k not in ("cards", "via", "body")} for a in t["audit"]]
-    T["_findings"] = audit_findings(ids, cites)
+        t["audit"] = [{k: a.get(k, "") for k in ("audit", "part", "sev", "label", "summary", "how", "o", "defer")} for a in t["audit"]]
+    T["_findings"] = allf
     return T
 
 
@@ -517,16 +536,25 @@ def part_state(w, k: int) -> str:
     return s + (", audited" if s == "done" and any(a >= k for a in audited) else "")
 
 
+def find_mark(hits, cls="") -> str:
+    """A card's audit signal: a filled dot while a finding on it is open (waits for your pick or a fix; red when one is
+    high), a ring once every finding on it is closed (fixed, deferred or not picked); nothing without findings."""
+    if not hits:
+        return ""
+    op = [a for a in hits if a.get("o") in OPEN]
+    if op:
+        sev = "high" if any(a["sev"] == "high" for a in op) else "med"
+        return f'<i class="fm {cls} {sev}" title="{len(op)} open audit finding(s): {e(", ".join(a["label"] for a in op))}"></i>'
+    return f'<i class="fm {cls} closed" title="{len(hits)} audit finding(s), all closed: fixed, deferred or not picked"></i>'
+
+
 def chip(i, by_id, trails, latest=None, short=False):
     """A card on a part row: its id and short title (the id alone when an earlier part already showed it); a dot
     counting the latest audit's findings on it, red when one is high."""
     t = by_id.get(i)
     if not t:
         return ""
-    hits = [a for a in trails.get(i, {}).get("audit", []) if latest and a["audit"] == latest[0] and a["part"] == latest[1]]
-    sev = "high" if any(a["sev"] == "high" for a in hits) else "med"
-    mark = (f'<span class="cfind {sev}" title="{len(hits)} finding(s) in the latest audit: {e(", ".join(a["label"] for a in hits))}">{len(hits)}</span>'
-            if hits else "")
+    mark = find_mark(trails.get(i, {}).get("audit", []), "cfind")
     title = e(plain(t["title"]))
     body = "" if short else f'<span class="ct">{title}</span>'
     return (f'<a class="cid cchip {t.get("status", "open")}{" again" if short else ""}" href="/cards?c={i}" data-card="{i}" title="{i}: {title}">'
@@ -538,33 +566,77 @@ def chip(i, by_id, trails, latest=None, short=False):
 SEV = {"high": "H", "medium": "M", "low": "L", "info": "I"}
 
 
-def fixes(note: str, k: int) -> tuple[str, dict[str, tuple[bool, str]]]:
-    """The build note's '## Fixes after part k': its Status line, and finding label -> (done, what was done).
-    A line is '- [x] M2 what' (ticked or not) or '- M2 -> change -> test' (written once done)."""
+def fixes(note: str, k: int) -> tuple[str, list[dict]]:
+    """The build note's '## Fixes after part k' (fix.md): its Status line, and one entry per finding id it names, in
+    order: {label, done, text, detail}. A line is '- [x] M2 -> change -> test' (ticked or not; without a box it is done
+    once it has an arrow), '- **M2** (gist) -> change -> test', several '**L7** -> ...' on one line, or
+    '- [x] M6 -> deferred <id> -> why'. Indented lines under an entry are its detail."""
     m = re.search(rf"^## Fixes after part {k}\b[^\n]*\n(.*?)(?=^## |\Z)", note or "", re.M | re.S)
     if not m:
-        return "", {}
+        return "", []
     st = re.search(r"^Status:\s*(.+)$", m[1], re.M)
-    out = {}
+    out = []
     for ln in m[1].splitlines():
-        if (x := re.match(r"\s*- (?:\[([ xX])\] )?\**([HMLI]\d+)\b\**[:.]?\s*(.*)", ln)):
-            text = x[3].strip()
-            arrow = text.startswith("->") or "->" in text
-            if arrow:
-                text = " -> ".join(p.strip() for p in text.lstrip("-> ").split("->") if p.strip())
-            out[x[2]] = ((x[1] or " ") != " " or arrow and not x[1], text)
-    return (st[1] if st else ""), out
+        x = re.match(r"- (?:\[([ xX])\] )?(.*)", ln)
+        if not x:
+            if out and ln.startswith((" ", "\t")) and ln.strip():
+                out[-1]["detail"].append(ln)
+            continue
+        body = x[2].strip()
+        cuts = [(c.start(), c.end(), c[1]) for c in re.finditer(r"\*\*([HMLI]\d+)\*\*", body)
+                if c.start() == 0 or re.search(r"[.;]\s*$", body[:c.start()])]
+        if not cuts and (c := re.match(r"\**([HMLI]\d+)\b\**[:.]?", body)):
+            cuts = [(0, c.end(), c[1])]
+        for i, (a, b, lab) in enumerate(cuts):
+            text = body[b:cuts[i + 1][0] if i + 1 < len(cuts) else len(body)].strip().lstrip(":.").strip()
+            out.append(dict(label=lab, done=(x[1] or " ") != " " or (x[1] is None and "->" in text), text=text, detail=[]))
+    return (st[1].replace("**", "") if st else ""), out
 
 
 def picks(section: str) -> set[str] | None:
-    """Labels the user picked in an audit's '## User picks' (all of them when it says 'all'); None before picks."""
-    m = re.search(r"^## User picks[^\n]*\n(.*?)(?=^## |\Z)", section, re.M | re.S)
+    """Ids the user picked in an audit's '## User picks' ({'*'} for all of them); None before picks. The format
+    (revise/audit.md) is 'Picked: H1, M2' or 'Picked: all', and 'Not picked: ...'; older free text is read leniently."""
+    m = re.search(r"^#+ User picks[^\n]*\n(.*?)(?=^## |\Z)", section, re.M | re.S)
     if not m:
         return None
-    body = "\n".join(ln for ln in m[1].splitlines() if not re.search(r"skip|not picked|left out", ln, re.I))
-    if re.search(r"\ball (the )?findings\b|\bfix(es)? everything\b", body, re.I):
+    body = "\n".join(ln for ln in m[1].splitlines() if not re.search(r"skip|not picked|left out|none of", ln, re.I))
+    if re.search(r"\ball (the )?findings\b|\bpicked:\s*all\b|\bfix(es)? everything\b", body, re.I):
         return {"*"}
     return set(re.findall(r"\b([HMLI]\d+)\b", body))
+
+
+def resolver(fs, labels):
+    """Finding id -> finding: its label (auditor.md: letter + count within the severity; for an older numbered report,
+    letter + item number), else letter + count within the severity."""
+    a = {f["label"]: f for f in fs}
+    b = {f.get("alt", f["label"]): f for f in fs}
+    return lambda x: a.get(x) or b.get(x)
+
+
+def later_ids(doc) -> dict[str, str]:
+    """Deferred-work id -> its text, from README's deferred-work list (each item starts with its id)."""
+    out = {}
+    for t, its in stages(doc):
+        if t == later_heading(doc):
+            for _, x in its:
+                if (m := re.match(r"\s*([A-Za-z][\w]*[.\-]\d+)\b[:.]?\s*(.*)", x)):
+                    out[m[1]] = m[2]
+    return out
+
+
+def split_fix(text: str) -> tuple[str, str]:
+    """(change, test) from 'finding -> change -> test'; a leading '(gist)' segment is the finding again and dropped."""
+    segs = [s.strip() for s in text.split("->") if s.strip()]
+    if len(segs) > 1 and re.fullmatch(r"\(.*\)", segs[0]):
+        segs.pop(0)
+    test = segs.pop() if len(segs) > 1 and re.search(r"test|::", segs[-1], re.I) else ""
+    return "; ".join(segs), test
+
+
+def md_inline(s: str) -> str:
+    s = e(s)
+    s = re.sub(r"\x60([^\x60]+)\x60", r"<code>\1</code>", s)
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
 
 
 def mini_md(text: str) -> str:
@@ -607,7 +679,9 @@ def finding_gist(f) -> tuple[str, str]:
         head = ""
     head = head[:1].upper() + head[1:]
     lines_ = [ln for ln in f.get("body", "").splitlines() if ln.strip()]
-    pick = next((ln for ln in lines_ if re.match(r"\s*[-*]\s*\*\*(What|Problem)\b", ln)), lines_[0] if lines_ else "")
+    label = r"\s*[-*]\s*\*\*(\w+)"                                  # auditor.md bullets: Where, Problem, Verified, Fix, Cards
+    pick = next((ln for ln in lines_ if re.match(r"\s*[-*]\s*\*\*(What|Problem)\b", ln)),
+                next((ln for ln in lines_ if not re.match(label + r"[^*]*\*\*", ln)), ""))
     first = re.sub(r"^\s*[-*]\s*(\*\*[^*]+\*\*:?\s*)?", "", pick)
     first = re.sub(r"[\x60*]", "", first)
     sent = re.split(r"(?<=[.;])\s+(?=[A-Z])", first)[0].strip()
@@ -628,20 +702,33 @@ def side_map(doc, by_id, ws) -> str:
         return ""
     T = trails_cached(doc)
     latest, now = None, set()
+    impl, unbuilt, unaudited = set(), set(), set()     # implemented: every part listing the card is built; audited: and audited
     for w in ws:
+        aud = []
         if w.get("audit"):
             aud = sorted(map(int, re.findall(r"^## Audit after part (\d+)", (ROOT / w["audit"]).read_text(encoding="utf-8"), re.M)))
             if aud:
                 latest = (w["audit"], aud[-1])
         if w.get("brief") and w.get("build"):
             k = next_part((ROOT / w["build"]).read_text(encoding="utf-8"))
-            now |= set(part_cards((ROOT / w["brief"]).read_text(encoding="utf-8")).get(k or 0, []))
+            pcs = part_cards((ROOT / w["brief"]).read_text(encoding="utf-8"))
+            now |= set(pcs.get(k or 0, []))
+            built = part_count(w)[0]
+            upto = aud[-1] if aud else 0
+            for p, ids in pcs.items():
+                (impl if p <= built else unbuilt).update(ids)
+                if p > min(built, upto):
+                    unaudited.update(ids)
+    impl -= unbuilt
+    audited = impl - unaudited
     def tok(d):
         i = d["id"]
-        hits = [a for a in T.get(i, {}).get("audit", []) if latest and a["audit"] == latest[0] and a["part"] == latest[1]]
-        dot = f'<i class="{"high" if any(a["sev"] == "high" for a in hits) else "med"}"></i>' if hits else ""
-        return (f'<a class="cid tok {d.get("status", "open")}{" now" if i in now else ""}" href="/cards?c={i}" data-card="{i}" '
-                f'title="{i}: {e(plain(d["title"]))}{f" ({len(hits)} finding(s) in the latest audit)" if hits else ""}">{i}{dot}</a>')
+        hits = T.get(i, {}).get("audit", [])
+        op = sum(a.get("o") in OPEN for a in hits)
+        note = f" ({op} open audit finding(s))" if op else f" ({len(hits)} audit finding(s), all closed)" if hits else ""
+        st = " audited" if i in audited else " impl" if i in impl else ""
+        return (f'<a class="cid tok {d.get("status", "open")}{st}{" now" if i in now else ""}" href="/cards?c={i}" data-card="{i}" '
+                f'title="{i}: {e(plain(d["title"]))}{note}">{i}{find_mark(hits)}</a>')
     def row(g, cls=""):
         ds = [d for d in doc["decisions"] if d.get("group") == g["id"]]
         return (f'<div class="sm-row {cls}" data-fam="{e(g.get("prefix", ""))}"><span class="sm-l">{e(g.get("prefix", ""))}</span>'
@@ -660,8 +747,11 @@ def side_map(doc, by_id, ws) -> str:
         elif g.get("makes"):
             out.append(f'<div class="sm-out">{e(g["makes"])}</div>')
     out.append("</div>")
-    legend = ('<p class="sm-key"><span><a class="tok now demo">R4</a> in the part being built</span>'
-              '<span><a class="tok demo">P2<i class="high"></i></a> findings in the latest audit</span></p>')
+    legend = ('<p class="sm-key"><span><a class="tok impl demo">C3</a> built, not yet audited</span>'
+              '<span><a class="tok audited demo">C2</a> built and audited</span>'
+              '<span><a class="tok now demo">R4</a> in the part being built</span>'
+              '<span><a class="tok demo">P2<i class="fm med"></i></a> an audit finding is open</span>'
+              '<span><a class="tok demo">P4<i class="fm closed"></i></a> its findings are closed</span></p>')
     return (f'<aside class="sidemap" aria-label="Card map"><h3>Card map</h3><p class="sm-lede">Each letter is a family of decisions, '
             f'in the order data flows through the model. Hover a family to find its cards in the build; click a card for what became of it.</p>'
             f'{"".join(out)}{legend}</aside>')
@@ -859,7 +949,7 @@ def next_step(w):
     (its tab not closed) is named, but the next step's buttons stay: an interactive session stays open after its work."""
     step = _step(w)
     b = w["brief"]
-    for a, what in (("build", "A build"), ("fix", "A fix"), ("audit", "An audit"), ("spec", "A spec"), ("revise", "A reply"), ("revise-audit", "A reply to the audit")):
+    for a, what in (("build", "A build"), ("fix", "A fix"), ("audit", "An audit"), ("spec", "A spec"), ("revise", "A reply"), ("revise-audit", "A reply to the audit"), ("revise-questions", "A reply to your questions")):
         if b and (t := running(a, b)):
             open_ = ((f"{what} session is running (started {t}) and ends by itself; the buttons are for after it. ") if headless(a, b) else
                      f"{what} session is open (started {t}). If it has finished, close it (/exit); the buttons are for after that. ")
@@ -876,7 +966,7 @@ def audit_buttons(w):
     a = w["audit"]
     if not a:
         return ""
-    out = f'<a class="btn" href="/doc/{a}">Audit</a> <a class="btn" href="/doc/{a}#comment">Comment</a> '
+    out = f'<a class="btn" href="{audits_url(w)}">Audit</a> <a class="btn" href="/doc/{a}#comment">Comment</a> '
     if w["audit_comments"] == "open":
         out += btn("revise-audit", "Answer audit comments", w["brief"], True) + " "
     elif w["audit_thread"]:
@@ -967,30 +1057,6 @@ def todo(doc, ws, raw=False):
                 f'<div class="track-cols" aria-hidden="true"><span></span><span>Part</span><span>Cards</span><span>State</span></div>'
                 f'<ol class="plist">{rest}</div>')
     return "".join(box(t, b) for t, b in out)
-
-
-def launch_panel(doc, ws):
-    decided = [d for d in doc["decisions"] if d.get("status") == "decided"]
-    briefed = {i for w in ws for i in w["ids"]}
-    loose = sum(d["id"] not in briefed for d in decided)
-    framed = any(s[0] != later_heading(doc) for s in stages(doc))
-    rows = [btn("frame", "Frame", "", not framed) + '<input id="arg-frame" placeholder="Empty for the whole project, or a stage to add or re-cut">'
-            '<span class="hint">purpose, stages, a SPEC skeleton, the foundational questions</span>',
-            btn("scope", "Scope", "", framed) + '<input id="arg-scope" placeholder="Area to find open questions in"><span class="hint">questions that block building, as draft cards</span>',
-            btn("research", "Research") + '<input id="arg-research" placeholder="Card ids, e.g. A1 A3"><span class="hint">options, evidence, a recommendation, a challenge</span>',
-            btn("record", "Record") + '<span class="hint">applies what you sent from the board</span><span></span>',
-            btn("design", "Design") + f'<input id="arg-design" placeholder="Card ids, or empty for decided cards not in a brief"><span class="hint">the software plan; {loose} decided card(s) not in a brief</span>']
-    for action, label, opts, hint in [("brief", "Brief", [w["design"] for w in ws if w["design"] and not w["brief"]], "the page you read and approve"),
-                                      ("build", "Build", [w["brief"] for w in ws if w["approved"]], "builds an approved brief; again after the audit to fix"),
-                                      ("audit", "Audit", [w["brief"] for w in ws if w["build"]], "independent check against brief and design"),
-                                      ("spec", "Spec", [w["brief"] for w in ws if w["audit"]], "the spec describes what was built")]:
-        if opts:
-            sel = "".join(f'<option value="{e(p)}">{e(Path(p).stem)}</option>' for p in opts)
-            rows.append(btn(action, label) + f'<select id="arg-{action}">{sel}</select><span class="hint">{hint}</span>')
-        else:
-            rows.append(f'<button type="button" class="btn" disabled>{label}</button><span class="hint">nothing ready for this step</span><span class="hint">{hint}</span>')
-    rows.append(btn("free", "Open") + '<input id="arg-free" placeholder="Anything else: a question, a fix, something to explain"><span class="hint">a plain session</span>')
-    return "\n".join(rows)
 
 
 def stage_states(section, items):
@@ -1165,7 +1231,7 @@ def todo_items(doc, ws) -> list[tuple[str, str]]:
         _COMPACT = False
 
 
-ACTIONS = ("build", "fix", "audit", "spec", "revise", "revise-audit")
+ACTIONS = ("build", "fix", "audit", "spec", "revise", "revise-audit", "revise-questions")
 
 
 def marker_label(a, brief) -> str:
@@ -1222,111 +1288,263 @@ def rail(view, doc, ws) -> str:
     built, n = part_count(w)
     cards = doc["decisions"]
     nopen = sum(d.get("status", "open") in ("open", "draft") for d in cards)
+    try:
+        nfind = sum(f["o"] in OPEN for d in audit_data(w, doc=doc).values() for f in d["fs"]) if w else 0
+    except Exception:                       # the rail must render whatever an audit file holds
+        nfind = 0
     link = lambda v, href, label, extra="": (f'<a href="{href}" class="{"on" if v == view else ""}"' + (' aria-current="page"' if v == view else "")
                                              + f'><span class="r-l">{label}</span>{extra}</a>')
     nav = (link("now", "/", "Now", f'<i class="rdot {dot}" title="{"a session is running" if dot == "run" else "something waits on you" if dot else "idle"}"></i>')
            + link("cards", "/cards", "Cards", f'<span class="r-n{" warn" if nopen else ""}">{nopen or len(cards)}</span>')
+           + link("audits", "/audits", "Audits", f'<span class="r-n{" warn" if nfind else ""}" title="open findings">{nfind}</span>' if nfind else "")
            + link("library", "/library", "Library"))
     return (f'<nav class="rail" aria-label="Views"><a class="r-proj" href="/">{e(doc["board"].get("project", ROOT.name))}</a>'
             f'<span class="r-branch">{e(g["branch"])}</span><div class="r-nav">{nav}</div>'
-            f'<button type="button" class="btn r-start" data-drawer>Start a session</button>'
             f'<p class="r-foot"><b>{g["dirty"]}</b> uncommitted files<br>last commit {e(g["last"])}</p></nav>')
-
-
-def drawer(doc, ws) -> str:
-    """Start a session: the one recommended next action first, the other steps under it."""
-    items = todo_items(doc, ws)
-    rec = next(((t, b) for t, b in items if b), None)
-    top = (f'<div class="dr-rec"><p>{rec[0]}</p><div class="dr-btns">{rec[1]}</div></div>' if rec else
-           '<p class="hint">Nothing is queued. Pick a step below.</p>')
-    return (f'<aside id="drawer" hidden aria-label="Start a session"><header><h3>Start a session</h3>'
-            f'<button type="button" class="pclose" data-drawer aria-label="Close">×</button></header>'
-            f'<p class="hint">Each button opens a terminal with Claude in this repo, already working on that step.</p>'
-            f'<h4>Next</h4>{top}<h4>Other steps</h4><div class="launch">{launch_panel(doc, ws)}</div></aside>')
 
 
 def shell(view, title, body, scripts="", doc=None, ws=None) -> str:
     doc = doc or load()
     ws = ws if ws is not None else work()
-    return page(title, f'<div class="shell">{rail(view, doc, ws)}<main class="view v-{view}">{body}</main></div>{drawer(doc, ws)}'
+    return page(title, f'<div class="shell">{rail(view, doc, ws)}<main class="view v-{view}">{body}</main></div>'
                        f'<div id="toast" role="status"></div>', COMMON_JS + scripts + panel_js(doc))
 
 
-# ---- audit, one section at a time
+# ---- audits: what each found, what you picked, what was fixed (and with which test), what was deferred
 
-def audit_data(w):
-    """{part k: (findings, picks, fix status, fixes, picked())} for a work's audit, newest last."""
+OUTCOME = {"waiting": "waits for your pick", "tofix": "to fix", "fixing": "being fixed", "fixed": "fixed", "deferred": "deferred", "skipped": "not picked"}
+OPEN = ("waiting", "tofix", "fixing")
+
+
+def audit_secs(txt: str) -> dict[int, str]:
+    return {int(m[1]): m[2] for m in re.finditer(r"^## Audit after part (\d+)[^\n]*\n(.*?)(?=^## Audit after part |\Z)", txt, re.M | re.S)}
+
+
+def audit_meta(sec: str, prev: int, k: int) -> dict:
+    """covers, date and verdict from the report's head (auditor.md): 'Covers parts 3 to 7 (2026-12-02).' and
+    'Verdict: ...'; an older report without them: the parts since the last audit, and its last paragraph before the
+    first finding."""
+    head = re.split(r"^#{2,4} ", sec, maxsplit=1, flags=re.M)[0]
+    cov = re.search(r"^Covers parts? ([^(\n]+?)\s*(?:\(|\.?$)", head, re.M | re.I)
+    covers = cov[1].rstrip(".") if cov else (f"{prev + 1} to {k}" if k > prev + 1 else str(k))
+    date = re.search(r"\d{4}-\d{2}-\d{2}", head) or re.search(r"^#+ User picks\D*(\d{4}-\d{2}-\d{2})", sec, re.M)
+    v = re.search(r"^\**Verdict:?\**:?\s*(.+)$", head, re.M | re.I)
+    if v:
+        verdict = v[1]
+    else:
+        paras = [p.strip() for p in re.split(r"\n\s*\n", head) if p.strip() and not re.match(r"(\*\*)?(Severity count|Covers)", p.strip(), re.I)]
+        verdict = paras[-1] if paras else ""
+    return dict(covers=covers, date=(date[1] if date and date.re.groups else date[0]) if date else "", verdict=re.sub(r"\s+", " ", verdict))
+
+
+def audit_data(w, allf=None, doc=None) -> dict:
+    """{part k: audit} for a work's audit file, oldest first. An audit: its findings, each with its outcome (o: waiting,
+    tofix, fixed, deferred, skipped), change, test and deferred id; the picks, the fix session's status, fix entries no
+    finding matches (extra), and covers, date, verdict."""
     if not w.get("audit"):
         return {}
-    allf = trails_cached(load()).get("_findings", [])
+    if allf is None:
+        allf = trails_cached(load()).get("_findings", [])
+    later = later_ids(doc or load())
     atxt = (ROOT / w["audit"]).read_text(encoding="utf-8")
     note = (ROOT / w["build"]).read_text(encoding="utf-8") if w.get("build") else ""
-    secs = {int(m[1]): m[2] for m in re.finditer(r"^## Audit after part (\d+)[^\n]*\n(.*?)(?=^## Audit after part |\Z)", atxt, re.M | re.S)}
-    out = {}
+    secs = audit_secs(atxt)
+    out, prev = {}, 0
     for k in sorted(secs):
         fs = [f for f in allf if f["audit"] == w["audit"] and f["part"] == k]
         pk = picks(secs[k])
-        status, fx = fixes(note, k)
-        by_rank = {f["label"] for f in fs}
-        by_num = {f"{SEV[f['sev']]}{f['num']}": f["label"] for f in fs if f.get("num")}
-        if by_num and any(x not in by_rank for x in fx) and all(x in by_num for x in fx):
-            fx = {by_num[x]: v for x, v in fx.items()}
-            if pk and "*" not in pk:
-                pk = {by_num.get(x, x) for x in pk}
-        picked = (lambda pk_: lambda f: pk_ is not None and ("*" in pk_ or f["label"] in pk_))(pk)
-        out[k] = (fs, pk, status, fx, picked)
+        status, ents = fixes(note, k)
+        find = resolver(fs, [x["label"] for x in ents] + sorted(pk or ()))
+        by, extra = {}, []
+        for x in ents:
+            f = find(x["label"])
+            if f:
+                by.setdefault(f["label"], x)
+            else:
+                extra.append(x)
+        chosen = {f["label"] for x in (pk or ()) if (f := find(x))}
+        for f in fs:
+            x = by.get(f["label"])
+            f.update(change="", test="", defer="", defer_text="", detail="")
+            if x:
+                ids = [i for i in later if re.search(rf"(?<![\w.]){re.escape(i)}(?![\w])", x["text"])]
+                deferred = bool(re.search(r"deferr|deviation|accept", x["text"], re.I)) and (ids or re.match(r"\W*deferr", x["text"], re.I))
+                f["o"] = ("deferred" if deferred else "fixed") if x["done"] else "tofix"
+                f["change"], f["test"] = split_fix(x["text"])
+                f["detail"] = "\n".join(x["detail"])
+                if deferred and ids:
+                    f["defer"], f["defer_text"] = ids[0], later[ids[0]]
+                if deferred:                         # '-> deferred V2.3 -> why': the id is shown apart; keep the why
+                    f["change"] = re.sub(r"^\W*deferr\w*\s*(?:to\s+)?(?:[A-Za-z]\w*[.\-]\d+)?\s*[;:,]?\s*", "", f["change"], flags=re.I)
+            elif pk is None:
+                f["o"] = "waiting"
+            else:
+                f["o"] = "tofix" if ("*" in pk or f["label"] in chosen) else "skipped"
+        out[k] = dict(k=k, fs=fs, picks=pk, status=status, extra=extra, **audit_meta(secs[k], prev, k))
+        prev = k
     return out
 
 
 def audit_stats(d) -> dict:
-    fs, pk, status, fx, picked = d
-    n_pick = sum(map(picked, fs))
-    n_done = sum(1 for f in fs if picked(f) and fx.get(f["label"], (False,))[0])
-    if pk is None:
-        phase, cls = "Waiting for your picks: read the audit and say which to fix.", "wait"
+    fs = d["fs"]
+    c = collections.Counter(f["o"] for f in fs)
+    n_pick = c["tofix"] + c["fixing"] + c["fixed"] + c["deferred"]
+    n_done = c["fixed"] + c["deferred"]
+    if d["picks"] is None and not n_pick:
+        phase, cls = "Waits for your picks: read the findings and say which to fix.", "wait"
     elif n_done == n_pick:
-        phase, cls = f"All {n_pick} picked findings fixed.", "ok"
-    elif fx or status:
-        phase, cls = f"Fixing: {n_done} of {n_pick} done.", "run"
+        phase, cls = (f"All {n_pick} picked findings closed." if n_pick else "Nothing picked to fix."), "ok"
+    elif n_done or d["status"]:
+        phase, cls = f"Fixing: {n_done} of {n_pick} picked done.", "run"
     else:
-        phase, cls = f"{n_pick} picked, no fix session has started.", "wait"
+        phase, cls = f"{n_pick} picked, no fix session has run yet.", "wait"
     counts = {s: sum(f["sev"] == s for f in fs) for s in SEV if any(f["sev"] == s for f in fs)}
-    return dict(n=len(fs), n_pick=n_pick, n_done=n_done, phase=phase, cls=cls, counts=counts, status=status)
+    return dict(n=len(fs), n_pick=n_pick, n_done=n_done, phase=phase, cls=cls, counts=counts, status=d["status"], o=c)
 
 
-def findings_html(w, k, d, by_id, latest) -> str:
-    fs, pk, status, fx, picked = d
-    items = []
-    for f in fs:
-        done, what = fx.get(f["label"], (False, ""))
-        state = ("fixed" if done else "to fix") if picked(f) else "not picked"
-        cards = "".join(chip(c, by_id, {}, None, short=True).replace(" again", "") for c in sorted(set(f["cards"]) | set(f["via"])) if c in by_id)
-        where, gist = finding_gist(f)
-        full = mini_md(f.get("body", ""))
-        fid = f["label"] if latest else f"a{k}-{f['label']}"
-        where_html = f'<code class="fwhere">{e(where.replace(chr(96), ""))}</code>' if where else ""
-        full_html = (f'<details class="ffull"><summary>Read the full finding</summary><div class="ftext"><p><b>{e(f["summary"])}</b></p>{full}</div></details>'
-                     if full else "")
-        items.append(f'<li class="f {f["sev"]} {state.replace(" ", "-")}" id="{fid}"><a class="flab" href="{wurl(w, fid)}">{e(f["label"])}</a>'
-                     f'<div class="fsum">' + (f'<span class="falias" id="a{k}-{f["label"]}"></span>' if latest else "") + f'<p class="fgist">{e(gist)}</p><p class="fmeta">{where_html}'
-                     + (f'<span class="ftouch">touches {cards}</span>' if cards else "") + "</p>"
-                     + (f'<p class="fwhat">Fixed: {e(what)}</p>' if what else "") + full_html
-                     + f'</div><span class="fstate">{state}</span></li>')
-    return f'<ol class="findings">{"".join(items)}</ol>'
+def audits_url(w, frag="") -> str:
+    return f'/audits?w={urllib.parse.quote(w["name"])}' + (f"#{frag}" if frag else "")
 
 
-def audit_block(w, k, d, by_id, latest) -> str:
+def outcome_bar(s, big=False) -> str:
+    """The audit's findings as one bar, a segment per outcome, and the counts in words beside it."""
+    n = s["n"] or 1
+    order = ("fixed", "deferred", "fixing", "tofix", "waiting", "skipped")
+    segs = "".join(f'<i class="o-{o}" style="flex-grow:{s["o"][o]}"></i>' for o in order if s["o"][o])
+    words = ", ".join(f'<span class="o-{o}">{s["o"][o]} {OUTCOME[o]}</span>' for o in order if s["o"][o])
+    return (f'<span class="obar{" big" if big else ""}" role="img" aria-label="{e(re.sub("<[^>]+>", "", words))}">{segs}</span>'
+            f'<span class="owords">{words}</span>') if s["n"] else '<span class="owords">no findings</span>'
+
+
+def sev_words(s) -> str:
+    return ", ".join(f'<span class="sv-{k}">{n} {k}</span>' for k, n in s["counts"].items())
+
+
+def audit_brief(w, k, d) -> str:
+    """The audit after a part, on the Now page's part row: how it went in one line, and the way to its findings."""
     s = audit_stats(d)
-    counts = " ".join(f'<span class="sevc {sv}">{c} {sv}</span>' for sv, c in s["counts"].items())
-    meter = f'<span class="ameter"><i style="width:{100 * s["n_done"] / s["n_pick"] if s["n_pick"] else 0:.0f}%"></i></span>' if s["n_pick"] else ""
-    st = s["status"].replace(chr(96), "") if s["status"] else ""
-    head = (f'<div class="ab-head"><b>Audit after part {k}</b><span class="acounts">{counts}</span>'
-            f'<a class="btn" href="/doc/{w["audit"]}">Read the audit</a></div>')
-    if latest:
-        return (f'<div class="audblock" id="audit">{head}<div class="aphase {s["cls"]}"><b>{s["phase"]}</b>{meter}'
-                + (f'<span class="astatus">{e(st.replace("**", ""))}</span>' if st else "") + f'</div>{findings_html(w, k, d, by_id, True)}</div>')
-    return (f'<details class="audblock old" id="audit-{k}"><summary><b>Audit after part {k}</b>: {s["n"]} findings, {s["n_pick"]} picked, '
-            f'{s["n_done"]} of {s["n_pick"]} fixed</summary>{findings_html(w, k, d, by_id, False)}</details>')
+    return (f'<div class="audbrief"><p><b>Audit after part {k}</b> <span class="hint">parts {e(d["covers"])}'
+            f'{", " + e(d["date"]) if d["date"] else ""}</span></p><p class="ab-out">{outcome_bar(s)}</p>'
+            + (f'<p class="ab-v">{md_inline(d["verdict"][:320])}{"…" if len(d["verdict"]) > 320 else ""}</p>' if d["verdict"] else "")
+            + f'<p><a href="{audits_url(w, f"after-{k}")}">The {s["n"]} findings and what became of them</a></p></div>')
+
+
+def finding_row(w, k, f, by_id) -> str:
+    where, gist = finding_gist(f)
+    o = f["o"]
+    cards = "".join(chip(c, by_id, {}, None, short=True).replace(" again", "") for c in sorted(set(f["cards"]) | set(f["via"])) if c in by_id)
+    meta = (f'<code>{e(where.replace(chr(96), ""))}</code>' if where else "") + (f'<span class="au-cards">touches {cards}</span>' if cards else "")
+    res = ""
+    if f["defer"]:
+        res = f'<p class="au-res">Deferred to <b>{e(f["defer"])}</b></p>'
+    elif o == "tofix" and not f["change"]:
+        res = '<p class="au-res hint">Picked; no fix recorded yet.</p>'
+    fixtxt = ""
+    if f["change"] or f["test"]:
+        fixtxt = (f'<p class="au-fixfull"><b>{dict(tofix="Planned", fixing="Planned", deferred="Why").get(o, "Changed")}.</b> {md_inline(f["change"])}</p>'
+                  + (f'<p>Shown by {md_inline(f["test"] if chr(96) in f["test"] else chr(96) + f["test"] + chr(96))}</p>' if f["test"] else "")
+                  + mini_md(f["detail"]))
+    full = mini_md(f.get("body", ""))
+    more = (f'<details class="ffull"><summary>The finding{" and the fix" if f["detail"] or f["change"] else ""} in full</summary><div class="ftext">'
+            f'<p><b>{e(f["summary"])}</b></p>{full}'
+            + fixtxt + '</div></details>')
+    return (f'<li class="f au-f o-{o} s-{f["sev"]}" id="a{k}-{f["label"]}" data-o="{o}"><a class="au-id" href="#a{k}-{f["label"]}" title="{f["sev"]}">{e(f["label"])}</a>'
+            f'<div class="au-main"><p class="au-claim">{e(gist)}</p>{f"<p class=au-meta>{meta}</p>" if meta else ""}{res}{more}</div>'
+            f'<span class="au-o">{OUTCOME[o]}</span></li>')
+
+
+SEV_NAME = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
+
+
+def audit_section(w, k, d, by_id, fixing=False) -> str:
+    """An open audit: its findings grouped by severity, a line each with its state. A closed one: one line, folded."""
+    s = audit_stats(d)
+    pick = (f'<p class="au-pick"><a class="btn primary" href="/doc/{w["audit"]}#comment">Pick the fixes</a>'
+            f'<span class="hint">say which to fix, which to accept as deviations, which to skip</span></p>') if d["picks"] is None and not s["n_pick"] else ""
+    groups = "".join(
+        f'<h3 class="au-sev sv-{sv}">{SEV_NAME.get(sv, sv)} <span class="hint">{len(g)}</span></h3>'
+        f'<ol class="au-fs">{"".join(finding_row(w, k, f, by_id) for f in g)}</ol>'
+        for sv in SEV if (g := [f for f in d["fs"] if f["sev"] == sv]))
+    extra = "".join(f'<li><b>{e(x["label"])}</b> {md_inline(x["text"][:240])}</li>' for x in d["extra"])
+    phase = "A fix session is working on the picked findings." if fixing and s["cls"] != "ok" else s["phase"]
+    head = (f'<h2>Audit after part {k}</h2><span class="hint">parts {e(d["covers"])}{", " + e(d["date"]) if d["date"] else ""}'
+            f' · {s["n"]} findings: {sev_words(s)}</span>')
+    inner = ((f'<p class="au-v">{md_inline(d["verdict"])}</p>' if d["verdict"] else "") + pick + groups
+             + (f'<details class="au-extra"><summary>Also changed in the fix session, not a finding of this audit</summary><ul>{extra}</ul></details>' if extra else ""))
+    if s["cls"] == "ok":
+        return (f'<details class="au au-closed" id="after-{k}"><summary class="au-h">{head}'
+                f'<span class="au-phase ok">{phase}</span></summary>{inner}</details>')
+    return (f'<section class="au" id="after-{k}"><header class="au-h">{head}</header>'
+            f'<div class="au-sum"><p class="au-phase {"run" if fixing else s["cls"]}">{phase}</p><p class="au-bar">{outcome_bar(s, True)}</p></div>{inner}</section>')
+
+
+def audit_ledger(w, ad, plan) -> str:
+    """Every audit the brief plans and every one that ran, in part order: how each went, or that it is still to come."""
+    rows = []
+    done = sorted(ad)
+    for k in sorted(set(plan["due"]) | set(done)):
+        if k in ad:
+            s = audit_stats(ad[k])
+            rows.append(f'<li class="lg-row"><a href="#after-{k}"><b>After part {k}</b></a><span class="hint">parts {e(ad[k]["covers"])}</span>'
+                        f'<span class="lg-out">{outcome_bar(s)}</span><span class="lg-st {s["cls"]}">{s["phase"]}</span></li>')
+        else:
+            later = next((x for x in done if x > k), None)
+            word = (f"not run; the audit after part {later} covers it" if later else
+                    "due now" if plan["pending"] == k else "planned" if k > plan["built"] else "not run yet")
+            rows.append(f'<li class="lg-row lg-plan"><b>After part {k}</b><span class="hint">{word}</span></li>')
+    return f'<ol class="ledger">{"".join(rows)}</ol>' if rows else ""
+
+
+AUDITS_JS = r"""<script>
+(() => {
+  const bs = document.querySelectorAll("[data-of]");
+  bs.forEach(b => b.addEventListener("click", () => {
+    bs.forEach(x => x.classList.toggle("on", x === b));
+    const f = b.dataset.of.split(" ").filter(Boolean);
+    document.querySelectorAll(".au-f").forEach(li => li.hidden = f.length > 0 && !f.includes(li.dataset.o));
+  }));
+})();
+</script>"""
+
+
+def view_audits(name=None) -> str:
+    doc = load()
+    ws = work()
+    by_id = {d["id"]: d for d in doc["decisions"]}
+    w = current_work(ws, name)
+    others = "".join(f'<a class="wsel{" on" if x is w else ""}" href="{audits_url(x)}">{e(x["title"].split(":")[0])}</a>' for x in ws) if len(ws) > 1 else ""
+    if not (w and w.get("brief")):
+        body = '<header class="vhead"><h1>Audits</h1></header><p class="hint">No brief yet, so nothing to audit.</p>'
+        return shell("audits", "Audits", body, "", doc, ws)
+    rd = lambda r: (ROOT / r).read_text(encoding="utf-8") if r else None
+    plan = audit_plan(rd(w["brief"]) or "", rd(w["build"]), rd(w["audit"]))
+    ad = audit_data(w, doc=doc)
+    fixing = bool(ad) and bool(running("fix", w["brief"]))
+    if fixing:                               # a fix session is running: the latest audit's picked, unfixed findings are being fixed
+        for f in ad[max(ad)]["fs"]:
+            if f["o"] == "tofix":
+                f["o"] = "fixing"
+    links = "".join(f'<a class="btn" href="{h}">{t}</a>' for t, h in (("Read the audit file", f'/doc/{w["audit"]}' if w.get("audit") else ""),
+                    ("Comment on the audit", f'/doc/{w["audit"]}#comment' if w.get("audit") else ""), ("Build note", f'/doc/{w["build"]}' if w.get("build") else "")) if h)
+    head = (f'<header class="vhead"><h1>Audits</h1><a class="hint" href="{wurl(w)}">{e(w["title"])}</a>{f"<nav class=wsels>{others}</nav>" if others else ""}'
+            f'<span class="au-links">{links}</span></header>')
+    lede = ('<p class="sec-lede">An independent session checks the built parts against the brief, the design and the cards. '
+            'You pick which findings to fix; a fix session records each as the change it made and the test that shows it, or defers it to a later id.</p>')
+    ledger = audit_ledger(w, ad, plan)
+    if not ad:
+        body = head + lede + (ledger or "") + '<p class="hint">No audit has run on this work yet.</p>'
+        return shell("audits", "Audits", body, "", doc, ws)
+    allfs = [f for d in ad.values() for f in d["fs"]]
+    c = collections.Counter(f["o"] for f in allfs)
+    filt = ('<div class="cfilt au-filt" role="group" aria-label="Show findings">'
+            + f'<button type="button" class="btn on" data-of="">All {len(allfs)}</button>'
+            + "".join(f'<button type="button" class="btn" data-of="{v}">{t} {n}</button>' for t, v, n in
+                      (("Open", "waiting tofix", c["waiting"] + c["tofix"]), ("Fixed", "fixed", c["fixed"]), ("Deferred", "deferred", c["deferred"]), ("Not picked", "skipped", c["skipped"])) if n)
+            + '</div>')
+    last = max(ad)
+    secs = "".join(audit_section(w, k, ad[k], by_id, fixing and k == last) for k in sorted(ad, reverse=True))
+    body = head + lede + ledger + secs
+    return shell("audits", "Audits", body, AUDITS_JS + BUILD_JS, doc, ws)
 
 
 # ---- Now
@@ -1336,7 +1554,7 @@ def doing(w, a) -> str:
     built, n = part_count(w)
     return {"build": f"Part {built + 1} of {n} being built" if n and built < n else "Being built",
             "fix": "Audit findings being fixed", "audit": "Built parts being audited", "spec": "Spec being updated",
-            "revise": "Your comments on the brief being answered", "revise-audit": "Your comments on the audit being answered"}.get(a, a)
+            "revise": "Your comments on the brief being answered", "revise-audit": "Your comments on the audit being answered", "revise-questions": "Your questions on the build being answered"}.get(a, a)
 
 
 def band(doc, ws) -> str:
@@ -1348,7 +1566,7 @@ def band(doc, ws) -> str:
             where = label or doing(w, a)
             what = ""
             btns = (f'<a class="btn" href="/doc/{w["build"]}">Build note</a>' if w.get("build") else "") + \
-                   (f'<a class="btn" href="/doc/{w["audit"]}">Audit</a>' if w.get("audit") else "")
+                   (f'<a class="btn" href="{audits_url(w)}">Audit</a>' if w.get("audit") else "")
             strip = live(w["brief"], a) if a in ("build", "fix") else ""
             out.append(f'<div class="b-sess"><div class="b-top">{f"<span class=b-kind>{what}</span>" if what else ""}'
                        f'<b class="b-what">{e(where or w["title"])}</b><span class="b-when">{e(w["title"].split(":")[0])}, started {e(t)}</span></div>'
@@ -1429,8 +1647,8 @@ def stage_list(w, by_id) -> str:
         aud, block = "", ""
         if k in ad:
             s = audit_stats(ad[k])
-            aud = f'<span class="pl-aud {s["cls"]}">audit: {s["n_done"]} of {s["n_pick"]} picked fixes done</span>'
-            block = audit_block(w, k, ad[k], by_id, k == max(ad))
+            aud = f'<span class="pl-aud {s["cls"]}">audit: {s["n_done"]} of {s["n_pick"]} picked closed</span>' if s["n_pick"] else f'<span class="pl-aud {s["cls"]}">audited</span>'
+            block = audit_brief(w, k, ad[k])
         elif k in due:
             aud = '<span class="pl-aud plan">audit planned after</span>'
         chips = "".join(chip(i, by_id, {}, None, short=True) for i in pc.get(k, []) if i in by_id)
@@ -1442,7 +1660,7 @@ def stage_list(w, by_id) -> str:
     return f'<div class="partlist">{"".join(rows)}</div>'
 
 
-STEP_NAME = {"build": "Build", "fix": "Fix", "audit": "Audit", "spec": "Spec", "revise": "Approve", "revise-audit": "Fix"}
+STEP_NAME = {"build": "Build", "fix": "Fix", "audit": "Audit", "spec": "Spec", "revise": "Approve", "revise-audit": "Fix", "revise-questions": "Build"}
 
 
 STEP_MEANING = {
@@ -1480,7 +1698,7 @@ def flow(doc, ws, w, others="") -> str:
     run = {}
     for x, a, _, lab in lss:
         if x is w:
-            run[{"revise": "approve", "revise-audit": "fix"}.get(a, a)] = lab
+            run[{"revise": "approve", "revise-audit": "fix", "revise-questions": "build"}.get(a, a)] = lab
     st = {}
     fresh = sum(c.get("status") == "draft" and not c.get("kept") for c in cards)
     kept = sum(c.get("status") == "draft" and bool(c.get("kept")) for c in cards)
@@ -1506,9 +1724,9 @@ def flow(doc, ws, w, others="") -> str:
         st["build"] = ("done" if plan and not plan["next"] else "", f"{built} of {n} parts built" if n else ("not started" if not w["build"] else "started"), "#parts")
         due = plan["due"] if plan else []
         st["audit"] = ("done" if plan and due and set(due) <= set(plan["done"]) else "",
-                       f'{len(plan["done"])} of {len(due)} planned audits done' if plan else "", f'/doc/{w["audit"]}' if w["audit"] else "")
+                       f'{len(plan["done"])} of {len(due)} planned audits done' if plan else "", audits_url(w) if w["audit"] else "")
         st["fix"] = ("done" if s and s["n_pick"] and s["n_done"] >= s["n_pick"] and not (plan and plan["fix"]) else "",
-                     f'{s["n_done"]} of {s["n_pick"]} picked fixes done' if s and s["n_pick"] else ("nothing picked yet" if s else ""), "#audit" if s else "")
+                     f'{s["n_done"]} of {s["n_pick"]} picked fixes done' if s and s["n_pick"] else ("nothing picked yet" if s else ""), audits_url(w, f"after-{max(ad)}") if s else "")
         st["spec"] = ("done", "updated", "") if w["spec"] else ("", "", "")
         if not run and w["brief"] and w["approved"] and plan:        # mark the next step
             nxt = ("audit" if plan["pending"] else "fix" if plan["fix"] else "build" if plan["next"] else "spec" if not w["spec"] else None)
@@ -1627,9 +1845,159 @@ def view_now(name=None) -> str:
               f'<p class="hint">A part is built when the build note ticks every statement the brief sets for it. Open a part for its checklist and the audit that followed it.</p>'
               f'{stage_list(w, by_id)}{items_}</section>') if w and n else ""
     body = (f'<header class="vhead"><h1>Now</h1></header><div class="nowgrid"><div class="nowmain">{band(doc, ws)}{pipeline}'
-            f'<section><h2>Waits on you</h2>{waits}</section>{parts_}'
+            f'<section><h2>Waits on you</h2>{waits}</section>{questions_section(w)}{parts_}'
             f'<section><h2>Recent</h2><ul class="recent">{recent()}</ul></section></div>{side_map(doc, by_id, ws)}</div>')
-    return shell("now", "Now", body, NOW_JS + MAP_JS + BUILD_JS, doc, ws)
+    return shell("now", "Now", body, NOW_JS + MAP_JS + BUILD_JS + QUESTIONS_JS, doc, ws)
+
+
+# ---- questions a session left for you in the build note's ## Next (the Open line), and your answers
+
+ANSWERS = STATE / "answers"   # one file per build note: your answers and questions on its Open items, and the replies
+
+
+def open_questions(w) -> list[dict]:
+    """The questions for the user in the build note's ## Next: numbered items indented under the Open line (first line
+    the question in 2 or 3 sentences, further indented lines the details), else '(1) ... (2) ...' on the line itself."""
+    if not (w and w.get("build")):
+        return []
+    try:
+        txt = (ROOT / w["build"]).read_text(encoding="utf-8")
+    except OSError:
+        return []
+    m = re.search(r"^## Next[ \t]*\n(.*)\Z", txt, re.M | re.S)
+    lines = m[1].split("\n") if m else []
+    i = next((i for i, l in enumerate(lines) if re.match(r"\s*-\s*Open\b[^:]*:", l)), None)
+    if i is None:
+        return []
+    head = lines[i].split(":", 1)[1].strip()
+    qs: list[dict] = []
+    for l in lines[i + 1:]:
+        if l.strip() and not l[:1].isspace():
+            break
+        if (n := re.match(r"\s+(?:\d+[.)]|\(\d+\))\s+(.*)", l)):
+            qs.append({"q": n[1].strip(), "more": []})
+        elif qs:
+            qs[-1]["more"].append(l.strip())
+    if qs:
+        return qs
+    if not head or re.fullmatch(r"(nothing|none)\W*", head, re.I):
+        return []
+    parts = [q.strip(" ;.") for q in re.split(r"\(\d+\)\s*", head) if q.strip(" ;.")]
+    return [{"q": q, "more": []} for q in (parts if re.search(r"\(\d+\)", head) else [head])]
+
+
+def answers_file(w) -> Path:
+    return ANSWERS / Path(w["build"]).name
+
+
+ENTRY = re.compile(r"^## (Answer|Ask|Reply) (\d{4}-\d\d-\d\d \d\d:\d\d)\n\nQuestion: (.*?)\n\n(.*?)(?=^## (?:Answer|Ask|Reply) \d|\Z)", re.M | re.S)
+
+
+def thread(w) -> dict[str, list[tuple[str, str, str]]]:
+    """{question: [(kind, time, text), ...]} in file order. Kinds: Answer (yours; the latest counts), Ask (your question
+    about the item), Reply (a session's answer to an Ask). A question the session has since dropped is ignored."""
+    try:
+        txt = answers_file(w).read_text(encoding="utf-8")
+    except OSError:
+        return {}
+    out: dict[str, list] = {}
+    for m in ENTRY.finditer(txt):
+        out.setdefault(m[3].strip(), []).append((m[1], m[2], m[4].strip()))
+    return out
+
+
+def answer_of(entries) -> str | None:
+    return next((t for k, _, t in reversed(entries) if k == "Answer"), None)
+
+
+def asks_open(entries) -> bool:
+    """Your last Ask on the item has no Reply after it."""
+    last = next((k for k, _, _ in reversed(entries) if k in ("Ask", "Reply")), None)
+    return last == "Ask"
+
+
+def answer(build: str, question: str, text: str, kind: str = "answer") -> None:
+    ws = {w["build"]: w for w in work() if w.get("build")}
+    w, text = ws.get(build), text.strip()
+    if not w or question not in [q["q"] for q in open_questions(w)]:
+        raise ValueError("that question is no longer open in the build note")
+    if not text or len(text) > 20000:
+        raise ValueError("empty text" if not text else "text too long")
+    if "\n## " in "\n" + text:
+        text = re.sub(r"^## ", "### ", text, flags=re.M)              # a heading of yours never starts a new entry
+    f = answers_file(w)
+    ANSWERS.mkdir(parents=True, exist_ok=True)
+    if not f.exists():
+        f.write_text(f"# Answers and questions on the open items in {w['build']}\n\n"
+                     "The latest Answer per item counts; an Ask waits for a Reply (/workbench:revise questions).\n", encoding="utf-8")
+    with open(f, "a", encoding="utf-8") as fh:
+        fh.write(f"\n## {'Ask' if kind == 'ask' else 'Answer'} {datetime.now():%Y-%m-%d %H:%M}\n\nQuestion: {question}\n\n{text}\n")
+
+
+def more_html(lines: list[str]) -> str:
+    """Detail lines as paragraphs and '- ' bullets."""
+    out, ul = [], []
+    def flush():
+        if ul:
+            out.append("<ul>" + "".join(f"<li>{md_inline(x)}</li>" for x in ul) + "</ul>")
+            ul.clear()
+    para: list[str] = []
+    for l in lines + [""]:
+        if l.startswith("- "):
+            if para:
+                out.append(f"<p>{md_inline(' '.join(para))}</p>"); para = []
+            ul.append(l[2:])
+        elif not l:
+            if para:
+                out.append(f"<p>{md_inline(' '.join(para))}</p>"); para = []
+            flush()
+        else:
+            flush()
+            para.append(l)
+    return "".join(out)
+
+
+def questions_section(w) -> str:
+    qs = open_questions(w)
+    if not qs:
+        return ""
+    T = thread(w)
+    lis, n_ask = [], 0
+    who = {"Answer": "Your answer", "Ask": "You asked", "Reply": "Reply"}
+    for i, x in enumerate(qs, 1):
+        q, ents = x["q"], T.get(x["q"], [])
+        a, asking = answer_of(ents), asks_open(ents)
+        n_ask += asking
+        more = f'<details class="q-more"><summary>More detail</summary>{more_html(x["more"])}</details>' if x["more"] else ""
+        conv = "".join(f'<div class="q-ent q-{k.lower()}"><b>{who[k]}</b> <span class="hint">{t}</span>{more_html(txt.split(chr(10)))}</div>'
+                       for k, t, txt in ents)
+        form = (f'<textarea rows="2" aria-label="Your answer or question on item {i}" placeholder="{"Change your answer, or ask about it" if a else "Your answer, or a question about it"}"></textarea>'
+                f'<span class="q-btns"><button type="button" class="btn" data-answer="{e(q)}" data-kind="answer" data-build="{e(w["build"])}">{"Change answer" if a else "Save answer"}</button>'
+                f'<button type="button" class="btn" data-answer="{e(q)}" data-kind="ask" data-build="{e(w["build"])}">Ask</button></span>')
+        form = (f'<details class="q-edit"><summary>Change your answer or ask about it</summary><div class="q-form">{form}</div></details>' if a and not asking
+                else f'<div class="q-form">{form}</div>')
+        state = "q-done" if a and not asking else "q-asking" if asking else ""
+        lis.append(f'<li class="{state}"><p class="q-text">{md_inline(q)}</p>{more}{f"<div class=q-thread>{conv}</div>" if conv else ""}'
+                   f'{"<p class=hint>Waiting for a reply.</p>" if asking else ""}{form}</li>')
+    n_open = sum(answer_of(T.get(x["q"], [])) is None for x in qs)
+    reply = (f'<p class="q-reply">{btn("revise-questions", "Answer my questions", w["brief"], True)} '
+             f'<span class="hint">{n_ask} question{"s" if n_ask != 1 else ""} of yours wait{"s" if n_ask == 1 else ""} for a reply.</span></p>'
+             if n_ask and w.get("brief") and not running("revise-questions", w["brief"]) else
+             '<p class="hint">A session is answering your questions.</p>' if n_ask and w.get("brief") else "")
+    return (f'<section id="questions"><h2>Questions from the build <span class="hint">{n_open} of {len(qs)} unanswered</span></h2>'
+            f'<p class="hint">From the Open line of the <a href="/doc/{w["build"]}">build note</a>. Save an answer and the next build session acts on it. '
+            f'Ask, and a short session replies here before you answer; it changes nothing else.</p>'
+            f'{reply}<ol class="questions">{"".join(lis)}</ol></section>')
+
+
+QUESTIONS_JS = r"""<script>
+document.querySelectorAll("[data-answer]").forEach(b => b.addEventListener("click", async () => {
+  const t = b.closest(".q-form").querySelector("textarea");
+  if (!t.value.trim()) { t.focus(); return toast(b.dataset.kind === "ask" ? "Write your question first." : "Write the answer first."); }
+  const [ok, msg] = await post("/answer", {build: b.dataset.build, question: b.dataset.answer, text: t.value, kind: b.dataset.kind});
+  if (ok) { t.value = ""; location.reload(); } else toast(msg);
+}));
+</script>"""
 
 
 # ---- Build
@@ -1649,11 +2017,11 @@ def pipeline_nav(doc) -> str:
     groups = doc.get("groups") or []
     T = trails_cached(doc)
     cnt = lambda g: sum(d.get("group") == g["id"] for d in doc["decisions"])
-    find = lambda g: sum(bool(T.get(d["id"], {}).get("audit")) for d in doc["decisions"] if d.get("group") == g["id"])
+    find = lambda g: sum(any(a.get("o") in OPEN for a in T.get(d["id"], {}).get("audit", [])) for d in doc["decisions"] if d.get("group") == g["id"])
     def row(g, cls=""):
         f = find(g)
         return (f'<a class="pn-row {cls}" href="#fam-{e(g.get("prefix", ""))}" data-fam="{e(g.get("prefix", ""))}"><span class="sm-l">{e(g.get("prefix", ""))}</span>'
-                f'<span class="pn-t">{e(g["title"])}</span><span class="pn-n">{cnt(g)}' + (f'<i title="{f} card(s) with audit findings"></i>' if f else "") + '</span></a>')
+                f'<span class="pn-t">{e(g["title"])}</span><span class="pn-n">{cnt(g)}' + (f'<i title="{f} card(s) with an open audit finding"></i>' if f else "") + '</span></a>')
     across = [g for g in groups if g.get("across")]
     joins = {g["into"]: g for g in groups if g.get("into")}
     flow = [g for g in groups if not g.get("across") and not g.get("into")]
@@ -1683,10 +2051,11 @@ def view_cards() -> str:
         i = d["id"]
         t = T.get(i, {})
         nf = len(t.get("audit", []))
+        no = sum(a.get("o") in OPEN for a in t.get("audit", []))
         ps = sorted({k for _, k, _ in t.get("parts", [])})
-        choice = plain(str(d.get("choice", "") or ""))
-        flags = " ".join(x for x in ("has-find" if nf else "", "in-now" if i in now_ids else "", d.get("status", "open")) if x)
-        meta = " · ".join(x for x in ((f"part {', '.join(map(str, ps))}" if ps else ""), (f"{nf} finding{'s' if nf != 1 else ''}" if nf else "")) if x)
+        choice = choice_text(d)
+        flags = " ".join(x for x in ("has-find" if nf else "", "open-find" if no else "", "in-now" if i in now_ids else "", d.get("status", "open")) if x)
+        meta = " · ".join(x for x in ((f"part {', '.join(map(str, ps))}" if ps else ""), (f"{nf} finding{'s' if nf != 1 else ''}, " + (f"{no} open" if no else "closed") if nf else "")) if x)
         return (f'<details class="crow {flags}" id="{i}" data-row="{i}"><summary><b class="cidm">{i}</b><span class="c-t">{e(plain(d["title"]))}'
                 + (f'<span class="c-ch">{e(choice[:140])}{"…" if len(choice) > 140 else ""}</span>' if choice else "")
                 + f'</span><span class="c-meta">{meta}{" · being built" if i in now_ids else ""}</span></summary><div class="cbody" data-fill="{i}"></div></details>')
@@ -1699,7 +2068,7 @@ def view_cards() -> str:
                         f'<p class="sec-lede">{e(plain(g.get("lede", "")))}</p><div class="crows">{"".join(row(d) for d in ds)}</div></section>')
     nd = sum(d.get("status") == "decided" for d in cards)
     filt = ('<div class="cfilt" role="group" aria-label="Filter"><button type="button" class="btn on" data-cf="">All</button>'
-            '<button type="button" class="btn" data-cf="has-find">Has findings</button><button type="button" class="btn" data-cf="in-now">In the part being built</button>'
+            '<button type="button" class="btn" data-cf="has-find">Has findings</button><button type="button" class="btn" data-cf="open-find">Open findings</button><button type="button" class="btn" data-cf="in-now">In the part being built</button>'
             '<button type="button" class="btn" data-cf="open">Open</button></div>')
     openq = (f'<section class="openq"><h2>Open questions</h2><div data-tab="decisions">{board_html}</div></section>' if open_
              else '<p class="hint openq-none">No open questions: every card is decided.</p>')
@@ -1733,6 +2102,15 @@ def first_sentence(p: Path) -> str:
     return ""
 
 
+def audit_word(w) -> str:
+    """An audit file's state in a few words, for the Library."""
+    ss = [audit_stats(d) for d in audit_data(w).values()]
+    if not ss:
+        return "no audit yet"
+    op = sum(s["o"]["tofix"] for s in ss)
+    return ("waits for your picks" if any(s["o"]["waiting"] for s in ss) else f"{op} to fix" if op else "all picked fixes closed")
+
+
 def view_library() -> str:
     doc = load()
     ws = work()
@@ -1742,7 +2120,7 @@ def view_library() -> str:
             if w.get(k):
                 st[w[k]] = {"design": "briefed" if w["brief"] else "", "brief": "approved" if w["approved"] else "to approve",
                             "build": "built" if part_count(w)[0] == part_count(w)[1] else f"{part_count(w)[0]}/{part_count(w)[1]} parts",
-                            "audit": "fixed" if all(audit_stats(d)["cls"] == "ok" for d in audit_data(w).values()) else "fixes open"}[k]
+                            "audit": audit_word(w)}[k]
     ex = explains(doc)
     def chips(p: Path) -> str:
         ids = ex.get(p.name, [])
@@ -1752,7 +2130,8 @@ def view_library() -> str:
         s = st.get(r, "")
         extra = (chips(p) + (f'<span class="l-1">{e(first_sentence(p))}</span>' if p.suffix == ".md" else "")) if note else ""
         name = f"{p.name}: {doc_title(p)}" if p.parent == ROOT else doc_title(p)
-        return (f'<li><a href="/doc/{r}" title="{e(r)}">{e(name)}</a>{f"<span class=lst>{s}</span>" if s else ""}'
+        view = next((f'<a class="l-view" href="{audits_url(w)}">findings and fixes</a>' for w in ws if w.get("audit") == r), "")
+        return (f'<li><a href="/doc/{r}" title="{e(r)}">{e(name)}</a>{f"<span class=lst>{s}</span>" if s else ""}{view}'
                 f'<span class="r-ago">{ago(p.stat().st_mtime)}</span>{extra}</li>')
     md = lambda d: sorted((DOCS / d).glob("*.md"), key=lambda p: -p.stat().st_mtime) if (DOCS / d).exists() else []
     groups = [("Decide", [p for p in sorted(DOCS.glob("*.md"))], "the decisions and what they rest on; the cards themselves are in Cards"),
@@ -1796,14 +2175,13 @@ def spine(path: Path, ws, by_id) -> str:
     finds = ""
     if ad:
         k = max(ad)
-        fs, _, _, fx, picked = ad[k]
-        finds = "".join(f'<a class="sp-f {f["sev"]}{" fixed" if fx.get(f["label"], (False,))[0] else ""}" href="{wurl(w, f["label"])}">{f["label"]}</a>' for f in fs)
+        finds = "".join(f'<a class="sp-f {f["sev"]} o-{f["o"]}" href="{audits_url(w, "a" + str(k) + "-" + f["label"])}" title="{OUTCOME[f["o"]]}">{f["label"]}</a>' for f in ad[k]["fs"])
     status = {"brief": "approved" if w["approved"] else "waits for approval", "build": f"{built} of {n} parts built"}.get(me, "")
     return (f'<nav class="spine" aria-label="Where this file sits"><div class="sp-1"><a href="{wurl(w)}">{e(w["title"])}</a>'
             f'<span class="sp-files">{files}</span>{f"<span class=sp-st>{status}</span>" if status else ""}</div>'
             f'<div class="sp-2">{f"<span class=sp-l>parts</span>{ps}" if ps else ""}'
             + (f'<span class="sp-l">cards</span><span class="sp-cards">{cards}</span>' if cards else "")
-            + (f'<span class="sp-l">latest audit</span>{finds}' if finds else "") + '</div></nav>')
+            + (f'<a class="sp-l" href="{audits_url(w)}">latest audit</a>{finds}' if finds else "") + '</div></nav>')
 
 # ---------------------------------------------------------------- pages and scripts
 
@@ -1832,18 +2210,22 @@ const P = document.getElementById("cardpanel"), esc = s => String(s ?? "").repla
 const sec = (h, body) => body ? '<section><h4>' + h + '</h4>' + body + '</section>' : "";
 const link = id => TRAILS[id] ? '<a class="cid" href="/cards?c=' + id + '" data-card="' + id + '">' + id + '</a> <span class="pt-t">' + esc(TRAILS[id].title) + '</span>' : esc(id);
 const stem = p => p.split("/").pop().replace(/\.md$/, "");
-const math = el => { if (self.renderMathInElement) renderMathInElement(el, {delimiters: [{left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false}); };
+const math = el => { if (self.renderMathInElement) renderMathInElement(el, {delimiters: [{left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false}); else addEventListener("load", () => math(el), {once: true}); };
 function render(id) {
   const t = TRAILS[id]; if (!t) return "";
   const code = t.code.map(([f, s]) => '<li><code>' + esc(f) + '</code> ' + s.map(x => '<span class="sym">' + esc(x) + '</span>').filter(x => !x.includes(">module<")).join(" ") + '</li>').join("");
   const tests = t.tests.map(f => '<li><code>' + esc(f) + '</code></li>').join("");
   const parts = t.parts.map(([w, k, s]) => '<li>' + esc(w.split(":")[0]) + ', part ' + k + ' <span class="pst ' + (s.startsWith("done") ? "ok" : "") + '">' + esc(s) + '</span></li>').join("");
-  const aud = t.audit.map(a => '<li class="sev-' + a.sev + '"><a href="/?w=' + encodeURIComponent(stem(a.audit)) + '#a' + a.part + '-' + esc(a.label) + '"><b>' + esc(a.label) + '</b></a> ' + esc(a.summary) +
-    ' <span class="hint">(after part ' + a.part + (a.how !== "named" ? ", " + esc(a.how) : "") + ')</span></li>').join("");
+  const aud = t.audit.map(a => '<li class="sev-' + a.sev + ' o-' + a.o + '"><a href="/audits?w=' + encodeURIComponent(stem(a.audit)) + '#a' + a.part + '-' + esc(a.label) + '"><b>' + esc(a.label) + '</b></a> ' + esc(a.summary) +
+    ' <span class="hint">(after part ' + a.part + (a.how !== "named" ? ", " + esc(a.how) : "") + ')</span> <span class="po">' + esc(({waiting: "waits for your pick", tofix: "to fix", fixed: "fixed", deferred: "deferred" + (a.defer ? " to " + a.defer : ""), skipped: "not picked"})[a.o] || "") + '</span></li>').join("");
   const later = t.later.map(([d, x]) => '<li class="' + (d ? "done" : "") + '">' + esc(x) + '</li>').join("");
   const dep = t.depends.map(x => '<li>' + link(x) + '</li>').join(""), by = t.by.map(x => '<li>' + link(x) + '</li>').join("");
   const findings = sec("Audit findings", aud && '<ul class="aud">' + aud + '</ul>');
-  return (t.choice ? '<p class="pchoice"><b>Choice.</b> ' + esc(t.choice) + '</p>' : "") + (t.why ? '<p class="pwhy">' + esc(t.why) + '</p>' : "") +
+  const ckey = (t.choice || "").split(/[:,]/)[0].trim();
+  const opts = (t.options || []).map(([k, l, w]) => '<li class="' + (k === ckey ? "chosen" : "") + '"><b>' + esc(k) + '.</b> ' + esc(l) + (w ? ' <span class="psub">' + esc(w) + '</span>' : "") + (k === ckey ? ' <span class="po">chosen</span>' : "") + '</li>').join("");
+  return (t.question ? '<p class="pq">' + esc(t.question) + '</p>' : "") + (t.why ? '<p class="pwhy">' + esc(t.why) + '</p>' : "") +
+    (t.choice ? '<p class="pchoice"><b>Choice.</b> ' + esc(t.choice) + (t.rec_why && ckey && ckey === t.rec ? ' <span class="psub">' + esc(t.rec_why) + '</span>' : "") + '</p>' : "") +
+    (opts ? '<details class="popts"><summary>The options</summary><ul>' + opts + '</ul></details>' : "") +
     ((t.explain || []).length ? '<p class="explain">' + t.explain.map(([x, u]) => '<a class="btn" href="' + esc(u) + '">Read the explainer: ' + esc(x) + '</a>').join("") + '</p>' : "") +
     findings + sec("Built in", code && '<ul>' + code + '</ul>') + sec("Tested by", tests && '<ul>' + tests + '</ul>') +
     sec("Part", parts && '<ul>' + parts + '</ul>') + sec("Revisit", later && '<ul class="later">' + later + '</ul>') +
@@ -1895,18 +2277,15 @@ const toast = m => { const t = document.getElementById("toast"); t.textContent =
 const post = async (url, body) => { const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); return [r.ok, await r.text()]; };
 document.querySelectorAll("[data-launch]").forEach(b => b.addEventListener("click", async () => {
   const a = b.dataset.launch, inp = document.getElementById("arg-" + a), arg = b.dataset.arg || (inp ? inp.value.trim() : "");
-  if ((a === "scope" || a === "research") && !arg) { document.getElementById("drawer").hidden = false; inp.focus(); toast(a === "scope" ? "Type the area to scope first." : "Type the card ids first."); return; }
+  if ((a === "scope" || a === "research") && !arg) { if (inp) inp.focus(); toast(a === "scope" ? "Type the area to scope first." : "Type the card ids first."); return; }
   const [ok, msg] = await post("/launch", {action: a, arg}); toast(ok ? msg : "Could not launch: " + msg);
 }));
 document.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", async () => {
   if (!confirm("Approve this brief? A build session can then start from it.")) return;
   const [ok, msg] = await post("/approve", {path: b.dataset.approve}); toast(ok ? "Approved." : msg);
 }));
-document.querySelectorAll("[data-drawer]").forEach(b => b.addEventListener("click", () => {
-  const d = document.getElementById("drawer"); d.hidden = !d.hidden; if (!d.hidden) d.querySelector("button,input,select").focus();
-}));
 let key, stale = false;
-const busy = () => document.querySelector("dialog[open]") || !document.getElementById("drawer").hidden || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || "");
+const busy = () => document.querySelector("dialog[open]") || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || "");
 if (!document.getElementById("doc")) setInterval(async () => {
   try { const k = await (await fetch("/state", {cache: "no-store"})).text(); if (key && k !== key) stale = true; key = k; } catch (e) {}
   if (stale && !busy()) { sessionStorage.setItem("wb-y:" + location.pathname, scrollY); saveOpen(); location.reload(); }
@@ -2029,6 +2408,23 @@ if (h2s.length >= 4) {
   h2s.forEach((h, i) => { h.id ||= "s" + i; const a = document.createElement("a"); a.href = "#" + h.id; a.textContent = h.textContent; nav.append(a); });
   (h1 || el.firstChild).after(nav);
 }
+// a build note: each part or fixes section whose Status says done starts folded; the open one and ## Next stay open
+if (typeof FOLD !== "undefined" && FOLD) {
+  for (const h of [...el.querySelectorAll("h2")]) {
+    if (!/^(Part|Fixes)\b/.test(h.textContent)) continue;
+    const sib = []; let n = h.nextSibling;
+    while (n && !(n.nodeType === 1 && (n.tagName === "H2" || n.tagName === "DETAILS"))) { sib.push(n); n = n.nextSibling; }
+    const st = sib.find(x => x.nodeType === 1 && /^Status:/.test(x.textContent.trim()));
+    const boxes = sib.flatMap(x => x.nodeType === 1 ? [...x.querySelectorAll("input[type=checkbox]")] : []);
+    const done = st ? /^Status:\s*done/i.test(st.textContent.trim()) : boxes.length > 0 && boxes.every(b => b.checked);
+    const d = document.createElement("details"), s = document.createElement("summary");
+    d.className = "fold"; d.open = !done; h.before(d); s.append(h);
+    if (st || done) { const b = document.createElement("span"); b.className = "fold-st"; b.textContent = !st ? "done" : st.textContent.trim().replace(/^Status:\s*/, "").split(/\.\s|;/)[0]; s.append(b); }
+    d.append(s, ...sib);
+  }
+  const openHash = () => { const t = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1))); const d = t && t.closest("details.fold"); if (d) { d.open = true; t.scrollIntoView(); } };
+  addEventListener("hashchange", openHash); openHash();
+}
 const mm = el.querySelectorAll("pre code.language-mermaid");
 if (mm.length) import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs").then(({default: m}) => {
   mm.forEach(c => { const d = document.createElement("div"); d.className = "mermaid"; d.textContent = c.textContent; c.parentElement.replaceWith(d); });
@@ -2045,7 +2441,7 @@ def doc_page(path: Path) -> str:
     doc, ws = load(), work()
     by_id = {d["id"]: d for d in doc["decisions"]}
     body = (f'{spine(path, ws, by_id)}<p class="doc-upd hint">{e(rel(path))} · updated {ago(path.stat().st_mtime)}</p>'
-            f'<article class="doc" id="doc"></article>{comment_box(path)}<script id="src" type="text/plain">{src}</script><script>const CARD_IDS = {ids};</script>')
+            f'<article class="doc" id="doc"></article>{comment_box(path)}<script id="src" type="text/plain">{src}</script><script>const CARD_IDS = {ids}; const FOLD = {"true" if path.parent == STEPS["builds"] else "false"};</script>')
     return shell("library", path.name, body, DOC_JS, doc, ws)
 
 
@@ -2093,7 +2489,7 @@ def model(action: str) -> str | None:
 
 
 PROMPTS = {"frame": "/workbench:frame {a}", "scope": "/workbench:scope {a}", "research": "/workbench:research {a}", "record": "/workbench:record",
-           "design": "/workbench:design {a}", "brief": "/workbench:brief {a}", "revise": "/workbench:revise {a}", "revise-audit": "/workbench:revise audit {a}", "build": "/workbench:build {a}", "fix": "/workbench:build {a} fix",
+           "design": "/workbench:design {a}", "brief": "/workbench:brief {a}", "revise": "/workbench:revise {a}", "revise-audit": "/workbench:revise audit {a}", "revise-questions": "/workbench:revise questions {a}", "build": "/workbench:build {a}", "fix": "/workbench:build {a} fix",
            "audit": "/workbench:audit {a}", "spec": "/workbench:spec {a}", "free": "{a}"}
 
 
@@ -2101,7 +2497,7 @@ def launch(action: str, arg: str) -> str:
     """Open a terminal running claude with this step's prompt. Without a known terminal, return the command to paste."""
     if action not in PROMPTS or not SAFE_ARG.fullmatch(arg):
         raise ValueError("unknown action, or characters not allowed in the text")
-    if action in ("build", "fix", "audit", "spec", "revise", "revise-audit") and not is_brief(arg):
+    if action in ACTIONS and not is_brief(arg):
         raise ValueError("not a brief in docs/briefs")
     if action in ("scope", "research") and not arg:
         raise ValueError("needs an area or card ids")
@@ -2124,7 +2520,7 @@ def launch(action: str, arg: str) -> str:
             old.unlink(missing_ok=True)
     script = STATE / f"launch-{action}-{datetime.now():%Y%m%d-%H%M%S}.sh"   # one per launch: two quick clicks never share one
     # A session on a brief leaves a marker while claude runs, so the dashboard shows it instead of a Start button.
-    mark = shlex.quote(str(STATE / "running" / f"{action}--{Path(arg).name}")) if action in ("build", "fix", "audit", "spec", "revise", "revise-audit") else ""
+    mark = shlex.quote(str(STATE / "running" / f"{action}--{Path(arg).name}")) if action in ACTIONS else ""
     pre = f'mkdir -p "$(dirname {mark})"; echo "$$ $(date +%H:%M)" > {mark}\n' if mark else ""
     if action in ("build", "fix"):                  # the hook that records each step and asks for the note when it goes stale
         pulse_py = f"python3 {shlex.quote(str(HERE / 'build_pulse.py'))}"
@@ -2334,6 +2730,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(view_cards().encode(), head=head)
             if path == "/library":
                 return self.reply(view_library().encode(), head=head)
+            if path == "/audits":
+                return self.reply(view_audits(qs.get("w", [None])[0]).encode(), head=head)
             if path == "/pulse" and is_brief(q := urllib.parse.parse_qs(self.path.partition("?")[2]).get("b", [""])[0]):
                 a = "fix" if "a=fix" in self.path else "build"
                 return self.reply(json.dumps(pulse_data(q, a)).encode(), "application/json", head=head)
@@ -2374,6 +2772,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
             elif self.path == "/comment":
                 b = json.loads(raw)
                 comment(str(b.get("path", "")), str(b.get("text", "")))
+                msg = "saved"
+            elif self.path == "/answer":
+                b = json.loads(raw)
+                answer(str(b.get("build", "")), str(b.get("question", "")), str(b.get("text", "")), str(b.get("kind", "answer")))
                 msg = "saved"
             elif self.path == "/approve":
                 approve(str(json.loads(raw).get("path", "")))

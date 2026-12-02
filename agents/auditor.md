@@ -20,3 +20,9 @@ Run the whole suite, slow tests included, once; then single tests as you read th
 Bash is for running tests and `workbench check` only; do not edit files or run commands that write outside test caches.
 
 Report at most 15 findings (about 800 words), most severe first; if more exist, end with one line counting the rest by severity. Each: file:line, what is wrong, how you verified it (or "unverified"). End with a short list of what you checked and found fine, so gaps in the audit are visible.
+
+Report format (the dashboard's audit view reads it; the user picks and the fix session cites findings by id):
+- First lines: `Covers parts <a> to <k> (<YYYY-MM-DD>).`, then `**Severity count: <n> high, <n> medium, <n> low, <n> info.**`, then `Verdict: <one or two sentences: how the built parts stand>`.
+- One heading per severity present, `### High`, `### Medium`, `### Low`, `### Info`; under it each finding starts with a bold line `**M2. <file:line>: <the claim in one line>**`. The id is the severity letter (H, M, L, I) and the count within that severity; never a numbered list, never renumbered later.
+- Under that line, bullets: `- **Where:**`, `- **Problem:**`, `- **Verified:**` (or unverified), `- **Fix:**`, and `- **Cards:** <ids>` when it touches decided cards.
+- Then `### Checked and found fine`.

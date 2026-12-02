@@ -188,6 +188,31 @@ def parts(brief: str) -> list[tuple[int, str]]:
     return [(int(k), t.strip()) for k, t in re.findall(r"^## Part (\d+):\s*(.+)$", brief, re.M)]
 
 
+def part_line(brief: str, k: int, key: str) -> str | None:
+    """A 'Key: value' line in the brief's ## Part k section (Model: opus), or None."""
+    m = re.search(rf"^## Part {k}:[^\n]*\n(.*?)(?=^## |\Z)", brief, re.M | re.S)
+    v = re.search(rf"^{key}:\s*(\S+)\s*$", m[1], re.M) if m else None
+    return v[1].lower() if v else None
+
+
+def note_shape(note: str) -> list[str]:
+    """The build note's layout (note-template.md): parts in order, Fixes headings the dashboard reads, ## Next last."""
+    heads = re.findall(r"^## (.+)$", note, re.M)
+    bad, last = [], 0
+    for h in heads:
+        if m := re.match(r"Part (\d+)\b", h):
+            if int(m[1]) <= last:
+                bad.append(f"part {m[1]} comes after part {last}")
+            last = int(m[1])
+        elif h.startswith("Fixes") and not re.match(r"Fixes after part \d+$", h):
+            bad.append(f"'## {h}' should be '## Fixes after part k'")
+        elif h.startswith("Record"):
+            bad.append(f"'## {h}': a part's record is '### Record' under its part")
+    if "Next" in heads and heads[-1] != "Next":
+        bad.append("'## Next' is not the last section")
+    return bad
+
+
 def card_table(brief: str) -> list[tuple[list[int], list[str]]]:
     """Rows of the brief's 'Needs a card before its part' table: (parts, card ids)."""
     m = re.search(r"^## Needs a card[^\n]*\n(.*?)(?=^## |\Z)", brief, re.M | re.S)
@@ -283,6 +308,12 @@ def note_parts(note: str) -> dict[int, list[bool]]:
 def next_part(note: str) -> int | None:
     m = re.search(r"^Next part:\s*(\d+) of \d+", note, re.M)
     return int(m[1]) if m else None
+
+
+def resuming(note: str | None) -> bool:
+    """The last session stopped inside its part: ## Next has a Resume: line, and Next part names that same part."""
+    nxt = re.search(r"^## Next\b(.*?)(?=^## |\Z)", note or "", re.M | re.S)
+    return bool(nxt and re.search(r"^\s*-?\s*Resume:", nxt[1], re.M))
 
 
 def last_built(note: str, n: int) -> int:
@@ -510,13 +541,16 @@ def _step(w):
     audit_link = audit_buttons(w)
     if plan["next"]:
         k, n, built = plan["next"], plan["n"], plan["built"]
-        cont = btn("build", f"Continue: part {k} of {n}", b, not plan["pending"])
+        verb = "Resume" if resuming(rd(w["build"])) else "Continue"
+        cont = btn("build", f"Skip audit: part {k} of {n}" if plan["pending"] else f"{verb}: part {k} of {n}", b, not plan["pending"])
         if plan["pending"]:
             return (f"has built part {built}: the brief plans an audit here, before part {k}.{prog}",
                     note + btn("audit", f"Audit up to part {built}", b, True) + " " + cont)
         if plan["fix"]:
             return (f"is audited up to part {built}: comment on the audit which findings to fix, then Fix; Continue then builds part {k}.{prog}",
-                    note + audit_link + btn("fix", "Fix", b, True) + " " + btn("build", f"Continue: part {k} of {n}", b))
+                    note + audit_link + btn("fix", "Fix", b, True) + " " + btn("build", f"{verb}: part {k} of {n}", b))
+        if verb == "Resume":
+            return f"is being built: part {k} of {n} is half done; Resume finishes it in a fresh session.{prog}", note + cont
         return f"is being built: part {k} of {n} next.{prog}", note + btn("audit", "Audit now", b) + " " + cont
     if plan["pending"]:
         return f"is built: audit it.{prog}", note + btn("audit", "Audit", b, True)
@@ -953,28 +987,41 @@ def launch(action: str, arg: str) -> str:
         raise ValueError("not a brief in docs/briefs")
     if action in ("scope", "research") and not arg:
         raise ValueError("needs an area or card ids")
+    if action in ("build", "fix") and (t := running("build", arg) or running("fix", arg)):
+        raise ValueError(f"a build session on this brief is already running (since {t})")
     prompt = PROMPTS[action].format(a=arg).strip()
+    part_model = None
     if action == "build":                           # name the part, so the session knows where it starts
         note = STEPS["builds"] / Path(arg).name
         n = max((k for k, _ in parts((ROOT / arg).read_text(encoding="utf-8"))), default=1)
         k = next_part(note.read_text(encoding="utf-8")) if note.exists() else 1
         prompt += f" part {k} of {n}" if k else ""
+        part_model = part_line((ROOT / arg).read_text(encoding="utf-8"), k or 1, "Model")
     exports = 'export PATH="$HOME/.local/bin:$PATH"\n' + "".join(f"export {k}={shlex.quote(v)}\n" for k, v in ENV.items())
-    model_ = f"--model {m} " if (m := model(action)) else ""
+    model_ = f"--model {m} " if (m := part_model if part_model in ("opus", "sonnet") else model(action)) else ""
     cmd = f"claude {model_}{shlex.quote(prompt)}" if prompt else "claude"
     STATE.mkdir(exist_ok=True)
+    for old in STATE.glob("launch-*"):              # a week old: no session, or relaunch loop, still reads it
+        if time.time() - old.stat().st_mtime > 7 * 86400:
+            old.unlink(missing_ok=True)
     script = STATE / f"launch-{action}-{datetime.now():%Y%m%d-%H%M%S}.sh"   # one per launch: two quick clicks never share one
     # A session on a brief leaves a marker while claude runs, so the dashboard shows it instead of a Start button.
     mark = shlex.quote(str(STATE / "running" / f"{action}--{Path(arg).name}")) if action in ("build", "fix", "audit", "spec", "revise", "revise-audit") else ""
     pre = f'mkdir -p "$(dirname {mark})"; echo "$$ $(date +%H:%M)" > {mark}\n' if mark else ""
     if action in ("build", "fix"):                  # the hook that records each step and asks for the note when it goes stale
-        hook = {"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [
-            {"type": "command", "command": f"python3 {shlex.quote(str(HERE / 'build_pulse.py'))}", "timeout": 10}]}]}}
+        pulse_py = f"python3 {shlex.quote(str(HERE / 'build_pulse.py'))}"
+        hook = {"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": pulse_py, "timeout": 10}]}],
+                          "Stop": [{"hooks": [{"type": "command", "command": pulse_py + " --stop", "timeout": 10}]}]}}
         script.with_suffix(".json").write_text(json.dumps(hook), encoding="utf-8")
         name = Path(arg).name
         pre += (f"export WORKBENCH_NOTE={shlex.quote(str(STEPS['builds'] / name))}\n"
                 f"export WORKBENCH_PULSE={shlex.quote(str(STATE / 'pulse' / (name + '.json')))}\n")
         cmd = cmd.replace("claude ", f"claude --settings {shlex.quote(str(script.with_suffix('.json')))} ", 1)
+        if action == "build":                       # a context handoff (build_pulse.py) flags a relaunch: a fresh session on the same part
+            flag = shlex.quote(str(STATE / "relaunch" / name))
+            pre += f"export WORKBENCH_RELAUNCH={flag}\n"
+            cmd = (f"for n in 1 2 3 4 5 6; do\n  rm -f {flag}\n  {cmd}\n  [ -f {flag} ] || break\n"
+                   f"  echo; echo \"Context handoff: starting a fresh session on the same part ($n)\"; sleep 3\ndone\nrm -f {flag}")
     post = f"rm -f {mark}\n" if mark else ""
     script.write_text(f"#!/bin/bash\ncd {shlex.quote(str(ROOT))}\n{exports}{pre}{cmd}\n{post}exec bash -l\n", encoding="utf-8")
     script.chmod(0o755)
@@ -1093,6 +1140,7 @@ def check() -> list[str]:
                 for k, names in delivers(txt).items() for nm in names if match_item(nm, stage_items(readme, txt)) is None]
         note = STEPS["builds"] / b.name
         ticked = note_parts(note.read_text(encoding="utf-8")) if note.exists() else {}
+        bad += [f"{rel(note)}: {x}" for x in (note_shape(note.read_text(encoding="utf-8")) if note.exists() else [])]
         bad += [f"{rel(note)}: part {k} has ticked statements but waits on {', '.join(ids)}"
                 for k, ids in waiting(txt, status).items() if any(ticked.get(k, []))]
     letters = "".join(g["prefix"] for g in doc["groups"] if len(str(g.get("prefix", ""))) == 1)

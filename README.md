@@ -9,7 +9,7 @@ A Claude Code plugin with eleven skills, three reviewer agents and a local dashb
 ## The ideas
 
 - **You decide; sessions recommend.** A model can argue any option well, so a choice is only made when you make it on the board. Your one formal sign-off is the brief.
-- **Nobody checks their own work.** The challenger, reviewer and auditor run in fresh contexts, on the other model than the work they check.
+- **Nobody checks their own work.** The challenger, reviewer and auditor run in fresh contexts; the challenger, the design's reviewer and the auditor run on the other model than the work they check.
 - **Plan placement and deletion before code.** The design says where each piece goes, what it reuses and what it deletes, so a build leaves nothing to refactor or clean up later.
 - **Files are the memory.** Every step starts in a fresh session and reads the state from `docs/`. Any session can be closed and restarted; the dashboard reads the same files.
 - **Big work in parts.** One part per session, each ending with a handoff note. Audits are planned up front, and you pick the fixes once per audit.
@@ -59,7 +59,7 @@ It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `App
 
 ## Large work: parts
 
-A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next` (never appends to it). The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
+A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next` (never appends to it). A session whose context fills up writes `Resume:` there and a fresh session on the same part starts by itself. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
 
 ## Models
 

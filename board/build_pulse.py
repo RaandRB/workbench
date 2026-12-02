@@ -5,16 +5,26 @@ The dashboard launches a build session with --settings naming this hook, and set
 WORKBENCH_PULSE (a json file); without them it does nothing. After every tool call it records what was just done (and the last test summary)
 in the pulse file, which the dashboard shows. When the build note has not changed for NUDGE_MIN minutes, it adds a line
 to the session's context asking it to update the note's ticks and Status line, at most once per NUDGE_MIN minutes.
+
+Context handoff: once the session's context passes CTX_LIMIT tokens, it asks the session (once) to finish the statement it
+is on, write a Resume: line in the note's ## Next and end its turn. Run as a Stop hook (--stop), it then flags
+WORKBENCH_RELAUNCH and ends the claude process; the launch script sees the flag and starts a fresh session on the same part.
 """
 import json
 import os
 import re
+import subprocess
 import sys
 import time
 from pathlib import Path
 
-NUDGE_MIN = 5         # the note is untouched this long
-TEST_MIN = 3         # or tests passed this long ago and the note has not changed since
+NUDGE_MIN = 10        # the note is untouched this long
+TEST_MIN = 5         # or tests passed this long ago and the note has not changed since
+CTX_LIMIT = 120_000  # tokens in context before the session hands off to a fresh one
+HANDOFF = ("Your context is at {k}k tokens, so this part continues in a fresh session that starts by itself. Finish the statement "
+           "you are on (if a long run is in flight, wait for it to end first; do not start a new one), then: tick what passes, fill "
+           "## Record, rewrite ## Next with 'Next part' still at this part and a 'Resume:' line saying what is left, the first "
+           "step first, and end your turn. Do not ask the user anything: the next session reads Resume and carries on.")
 TESTS = re.compile(r"(\d+ (?:passed|failed)[^\n=]*?) in [\d.]+s")
 
 
@@ -39,6 +49,75 @@ def last_said(path: str | None) -> str:
                 if b.get("type") == "text" and b.get("text", "").strip():
                     return " ".join(b["text"].split())[:1500]
     return ""
+
+
+def context_tokens(path: str | None) -> int:
+    """Tokens in the session's context at its latest reply, from the usage the transcript records."""
+    try:
+        with open(path or "", "rb") as f:
+            f.seek(0, 2)
+            f.seek(max(0, f.tell() - 300_000))
+            lines = f.read().decode("utf-8", "replace").splitlines()
+    except OSError:
+        return 0
+    for ln in reversed(lines):
+        if '"usage"' not in ln:
+            continue
+        try:
+            u = (json.loads(ln).get("message") or {}).get("usage") or {}
+        except ValueError:
+            continue
+        if u:
+            return sum(u.get(k, 0) or 0 for k in ("input_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"))
+    return 0
+
+
+def has_resume(note: str) -> bool:
+    try:
+        text = Path(note).read_text(encoding="utf-8")
+    except OSError:
+        return False
+    m = re.search(r"^## Next\b(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return bool(m and re.search(r"^\s*-?\s*Resume:", m[1], re.M))
+
+
+def claude_pid() -> int | None:
+    """The claude process this hook runs under: walk up the parents."""
+    pid = os.getppid()
+    for _ in range(8):
+        try:
+            argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
+            if Path(argv0).name == "claude":
+                return pid
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            return None
+        if pid <= 1:
+            return None
+    return None
+
+
+def on_stop() -> None:
+    """Stop hook: after a context handoff was asked for, relaunch once Resume is written, else ask for it once."""
+    note, pulse, flag = (os.environ.get(k) for k in ("WORKBENCH_NOTE", "WORKBENCH_PULSE", "WORKBENCH_RELAUNCH"))
+    if not (note and pulse and flag):
+        return
+    try:
+        ev = json.load(sys.stdin)
+        st = json.loads(Path(pulse).read_text())
+    except (OSError, ValueError):
+        return
+    if st.get("handoff") != ev.get("session_id"):
+        return
+    if has_resume(note):
+        Path(flag).parent.mkdir(parents=True, exist_ok=True)
+        Path(flag).write_text(str(time.time()))
+        if (pid := claude_pid()):                      # end the session a moment after this hook returns
+            subprocess.Popen(["sh", "-c", f"sleep 2; kill -TERM {pid}"], start_new_session=True,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    elif not ev.get("stop_hook_active"):
+        print(json.dumps({"decision": "block", "reason": "Context handoff pending: write the Resume: line in ## Next now "
+                          "(or, if a run is in flight, keep waiting on it and hand off when it ends)."}))
 
 
 def main() -> None:
@@ -72,17 +151,24 @@ def main() -> None:
     stale = (after_tests or now - note_at > NUDGE_MIN * 60) and now - old.get("nudged", 0) > gap
     if stale:
         st["nudged"] = now
+    tokens = context_tokens(ev.get("transcript_path"))
+    handoff = tokens > CTX_LIMIT and os.environ.get("WORKBENCH_RELAUNCH") and st.get("handoff") != ev.get("session_id")
+    if handoff:
+        st["handoff"] = ev.get("session_id")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(st))
-    if stale:
+    if handoff:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
+              "additionalContext": HANDOFF.format(k=tokens // 1000)}}))
+    elif stale:
         mins = int((now - note_at) / 60) if note_at else None
         msg = (f"The build note {note} has not changed for {mins} minutes" if mins is not None else f"There is no build note at {note} yet")
         if after_tests:
             msg += " since before the last passing test run"
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
               msg + ". The user follows the build from it. Now, in one edit: tick each statement whose test passes, "
-              "add sub-steps for work in progress if a statement is large, and set Status: to what you are doing. Then carry on."}}))
+              "and set Status: to what you are doing, in one line. Then carry on."}}))
 
 
 if __name__ == "__main__":
-    main()
+    on_stop() if "--stop" in sys.argv else main()

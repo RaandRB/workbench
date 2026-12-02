@@ -1,0 +1,19 @@
+---
+name: brief
+description: "Write the brief from a design: the page the user reads and approves, the contract the build follows and the audit checks."
+argument-hint: "design path in docs/designs/"
+disable-model-invocation: true
+model: sonnet
+---
+
+Goal: docs/briefs/<same file name as the design>, a page the user reads to understand and approve the work, that a session with no memory of this conversation can build from, and that an auditor can check.
+
+- What it delivers and why, in plain words, with the card ids.
+- Per card: the decision, the idea behind it, and what must hold as checkable statements (known input -> known answer, tolerances, error cases).
+- How it fits: the design in short (where things go, what is reused, what is deleted), linking the design. A ```mermaid diagram if it helps.
+- What it deliberately does not do (cite deferred-work ids), order of work, what is left to the builder, known risks.
+- Parts, the `Audits after parts:` line and the card table follow [format.md](format.md); the dashboard parses them.
+- Outcomes, not steps: the builder chooses how.
+- From the design's `## Not yet decided`: every choice a part needs gets a card id (a choice without a card gets a draft card now), listed per [format.md](format.md).
+
+Markdown with a `# Title`; the dashboard renders it at `/doc/docs/briefs/<file>` (TeX in `$...$` works). The user approves with the dashboard's Approve button (it adds an `Approved:` line; without the dashboard they add the line by hand) or comments in the box under the brief. Never approve it yourself. Reply with the file path, and the dashboard link if it is running.

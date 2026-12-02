@@ -1,0 +1,19 @@
+---
+name: design
+description: "Plan how decided cards land in the code before the brief: where each piece goes, what it reuses, what gets deleted. Reviewed by the reviewer agent."
+argument-hint: "card ids, or empty for decided cards not yet in a brief"
+disable-model-invocation: true
+model: opus
+---
+
+Goal: docs/designs/YYYY-MM-DD-<slug>.md, the software plan the brief and build follow, so the work adds what it needs and leaves nothing to refactor or clean up later.
+
+- Read the cards, the SPEC sections they touch, and the code as it is now. No production code.
+- Where each new piece goes (module, file), its public interface, and what existing code it calls instead of rewriting.
+- What existing code changes, and what becomes dead or duplicate and is deleted in the same build, with its tests.
+- The tests that pin the work: one truth test per behaviour that matters (known input, known answer), not one per helper.
+- As long as the work needs: a small change gets a short design. Do not build for deferred items beyond not blocking the ids the cards cite.
+- A choice the plan needs that no decided card settles is not settled here. Add it to docs/decisions.yaml as a `status: draft` card (as scope does), with a `why` that names what it blocks, and list it under `## Not yet decided` with its card id. The user keeps or drops it on the board; kept cards go through research and record like any other.
+- Give it to the `reviewer` agent. Put its points in a `## Review` section with their substance; change the design where they convince you.
+
+Reply with the link (`/doc/docs/designs/<file>`).

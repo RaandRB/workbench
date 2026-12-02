@@ -1,0 +1,35 @@
+# Decision cards. The dashboard's Decisions tab renders this file; `workbench check` keeps docs in step with it.
+# A card goes draft (a question) -> open (options, recommendation, challenge) -> decided (the user's choice).
+# Card id = group prefix + number (A1). SPEC sections use a section sign (§3) so a bare letter+number is always a card.
+board:
+  title: Decisions
+  lede: ""
+  later: Later            # README heading of the deferred-work list
+  # css: docs/board.css                # optional: styles for inline SVG figures (figs: [path.svg], fig_caps: [...])
+  # numbers: data/board_numbers.json   # optional: card text may use {{a.b:.1f}}, filled from this JSON file
+groups:
+  - id: arch
+    prefix: A
+    title: Architecture
+    lede: Where code lives and how it fits together.
+decisions: []
+# A card, for reference:
+#  - id: A1
+#    group: arch
+#    status: draft | open | decided
+#    title: One package per object
+#    question: How is the code split?
+#    why: What goes wrong if this stays undecided.
+#    depends: []
+#    options:                 # open and decided cards
+#      - {key: a, label: "Short label", what: "What it means.", leads_to: "What follows from it."}
+#    rec: a
+#    rec_why: Why.
+#    stakes: judgment | default
+#    context: ["Evidence, one point per line."]
+#    challenge: ["The challenger's points."]
+#    links: [["Long note", "/doc/docs/notes/2026-01-01-topic.md"]]
+#    figs: [docs/notes/fig.png]
+#    choice: "a, Short label (2026-01-01)"   # decided cards
+#    supersedes: ["exact phrase the choice makes wrong"]
+#    touches: ["§3"]          # SPEC sections that must cite the card

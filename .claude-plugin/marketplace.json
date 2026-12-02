@@ -1,0 +1,13 @@
+{
+  "name": "workbench",
+  "owner": {
+    "name": "RaandRB"
+  },
+  "plugins": [
+    {
+      "name": "workbench",
+      "source": "./",
+      "description": "Decide, design, build, audit, spec loop with a local dashboard."
+    }
+  ]
+}

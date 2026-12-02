@@ -70,13 +70,25 @@ The Now page shows the framework as a rail read left to right. The open phase li
 
 ![The Library: documents by step, and the explainers with the cards they explain](docs/dashboard-library.png)
 
-Build sessions keep a build note, which the dashboard reads. A hook keeps a pulse file and, only while a part is building, reminds the session to tick its note (at most twice unanswered).
+Build sessions keep a build note, which the dashboard reads. A hook keeps a pulse file (the last step, the last thing the session said and when, a step repeated while it waits on a run) and, only while a part is building, reminds the session to tick its note (at most twice unanswered).
 
-It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--env NAME=value` passes a variable to launched sessions.
+Questions a session leaves for you go as numbered items under the Open line of the note's `## Next`. The dashboard shows each with an answer box; answers and your questions about an item go to `.workbench/answers/<note>`. `/workbench:revise questions` replies to your questions, and the next build session acts on your answers.
+
+It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--env NAME=value` passes a variable to launched sessions (`--env WORKBENCH_CTX_LIMIT=400000` moves the context handoff point for a larger-context model; the default is 120k tokens).
+
+The same command serves sessions:
+
+| Command | What it does |
+|---|---|
+| `workbench check` | the decision docs agree (cards, SPEC and README citations, ticked parts only on decided cards) |
+| `workbench card --list`, `workbench card A1 A2` | cards one line each, or just the named cards with their line range, so no session reads `decisions.yaml` whole |
+| `workbench answers docs/builds/<note>` | the user's latest answer to each open item of a build note |
+| `workbench tidy` | drops week-old launch scripts and prompt files and stale relaunch flags in `.workbench/` (also run on every launch) |
+| `workbench init` | the decisions file and `docs/` folders, never overwriting |
 
 ## Large work: parts
 
-A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. A session whose context fills up writes `Resume:` there and a fresh session continues the same part. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
+A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. A session whose context fills up writes `Resume:` there and a fresh session continues the same part (up to six times). A statement you defer is marked `[~]` with its deferred-work id and counts as closed. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
 
 ## Models
 
@@ -98,4 +110,4 @@ bin/workbench     the dashboard command
 docs/             this README's diagram and screenshots
 ```
 
-Edits to the plugin take effect after `/reload-plugins`. MIT licensed.
+Installed from a local directory, the plugin runs from that directory: edits to skills reach new sessions at once, and a running session after `/reload-plugins`. MIT licensed.

@@ -17,51 +17,54 @@ import re
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 NUDGE_MIN = 10        # the note is untouched this long
 TEST_MIN = 5         # or tests passed this long ago and the note has not changed since
 UNANSWERED = 2       # reminders in a row with no note change before they stop
-CTX_LIMIT = 120_000  # tokens in context before the session hands off to a fresh one
+CTX_LIMIT = int(os.environ.get("WORKBENCH_CTX_LIMIT") or 120_000)  # tokens in context before the session hands off (set per model with --env)
 HANDOFF = ("Your context is at {k}k tokens, so this part continues in a fresh session that starts by itself. Finish the statement "
-           "you are on (if a long run is in flight, wait for it to end first; do not start a new one), then: tick what passes, fill "
+           "you are on (if a long run is in flight, wait for it to end with one blocking wait, not repeated checks; do not start a new one), then: tick what passes, fill "
            "## Record, rewrite ## Next with 'Next part' still at this part and a 'Resume:' line saying what is left, the first "
            "step first, and end your turn. Do not ask the user anything: the next session reads Resume and carries on.")
 TESTS = re.compile(r"(\d+ (?:passed|failed)[^\n=]*?) in [\d.]+s")
 
 
-def last_said(path: str | None) -> str:
-    """The session's latest line of commentary (its last assistant text block), read from the end of the transcript: costs the agent nothing."""
+def tail(path: str | None) -> list[str]:
+    """The transcript's last 300 KB as lines, read once per hook call."""
     try:
         with open(path or "", "rb") as f:
             f.seek(0, 2)
             f.seek(max(0, f.tell() - 300_000))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            return f.read().decode("utf-8", "replace").splitlines()
     except OSError:
-        return ""
+        return []
+
+
+def last_said(lines: list[str]) -> tuple[str, float | None]:
+    """The session's latest line of commentary (its last assistant text block) and when it was said: costs the agent nothing."""
     for ln in reversed(lines):
         if '"assistant"' not in ln or '"text"' not in ln:
             continue
         try:
-            m = json.loads(ln).get("message") or {}
+            o = json.loads(ln)
         except ValueError:
             continue
-        if m.get("role") == "assistant" and isinstance(m.get("content"), list):
+        m = o.get("message") or {}
+        if o.get("type") == "assistant" and m.get("role") == "assistant" and isinstance(m.get("content"), list):
             for b in reversed(m["content"]):
                 if b.get("type") == "text" and b.get("text", "").strip():
-                    return " ".join(b["text"].split())[:1500]
-    return ""
+                    try:
+                        at = datetime.fromisoformat(o["timestamp"].replace("Z", "+00:00")).timestamp()
+                    except (KeyError, ValueError, AttributeError):
+                        at = None
+                    return " ".join(b["text"].split())[:1500], at
+    return "", None
 
 
-def context_tokens(path: str | None) -> int:
+def context_tokens(lines: list[str]) -> int:
     """Tokens in the session's context at its latest reply, from the usage the transcript records."""
-    try:
-        with open(path or "", "rb") as f:
-            f.seek(0, 2)
-            f.seek(max(0, f.tell() - 300_000))
-            lines = f.read().decode("utf-8", "replace").splitlines()
-    except OSError:
-        return 0
     for ln in reversed(lines):
         if '"usage"' not in ln:
             continue
@@ -139,15 +142,17 @@ def main() -> None:
     except (OSError, ValueError):
         old = {}
     now = time.time()
-    st = dict(old, at=now, what=what)
-    if said := last_said(ev.get("transcript_path")):
-        st["said"] = said
+    st = dict(old, at=now, what=what, repeat=old.get("repeat", 0) + 1 if old.get("what") == what else 1)
+    lines = tail(ev.get("transcript_path"))
+    said, said_at = last_said(lines)
+    if said:
+        st.update(said=said, said_at=said_at or old.get("said_at") if said == old.get("said") else said_at or now)
     hits = TESTS.findall(json.dumps(ev.get("tool_response", ""))[-20000:].replace("\\n", "\n"))
     if hits:
         st.update(tests=hits[-1], tests_at=now)
     n = Path(note)
     note_at = n.stat().st_mtime if n.exists() else 0
-    tests_at = st.get("tests_at", 0)
+    tests_at = float(st.get("tests_at") or 0)
     after_tests = "passed" in st.get("tests", "") and tests_at > note_at and now - tests_at > TEST_MIN * 60
     gap = (TEST_MIN if after_tests else NUDGE_MIN) * 60
     # a reminder only while a part is being built (a fix or one-off session has no statements to tick), and at most
@@ -159,7 +164,7 @@ def main() -> None:
     st["unanswered"] = unanswered + 1 if stale else unanswered
     if stale:
         st["nudged"] = now
-    tokens = context_tokens(ev.get("transcript_path"))
+    tokens = context_tokens(lines)
     handoff = tokens > CTX_LIMIT and os.environ.get("WORKBENCH_RELAUNCH") and st.get("handoff") != ev.get("session_id")
     if handoff:
         st["handoff"] = ev.get("session_id")

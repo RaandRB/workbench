@@ -8,7 +8,7 @@ model: sonnet
 
 Goal: docs/briefs/<same file name as the design>, a page the user reads to understand and approve the work, that a session with no memory of this conversation can build from, and that an auditor can check.
 
-- What it delivers and why, in plain words, with the card ids.
+- What it delivers and why, in plain words, with the card ids (read them with `workbench card <ids>`, never docs/decisions.yaml whole).
 - Per card: the decision, the idea behind it, and what must hold as checkable statements (known input -> known answer, tolerances, error cases).
 - How it fits: the design in short (where things go, what is reused, what is deleted), linking the design. A ```mermaid diagram if it helps.
 - What it deliberately does not do (cite deferred-work ids), order of work, what is left to the builder, known risks.

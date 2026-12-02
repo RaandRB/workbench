@@ -22,7 +22,7 @@ Loop: `/workbench:frame` (once; again to add a stage) -> `scope` -> `record` -> 
 - Decisions live only in `docs/decisions.yaml`; SPEC and README cite card ids. `workbench check` must pass.
 - One file name per piece of work across docs/designs, briefs, builds and audits.
 - Deferred work goes on README's `## <later heading>` list with a stable id.
-- Tests: <command for one test file>; full suite once before a commit. A known bug not being fixed gets an expected-failure marker citing a deferred-work id.
+- Tests: <command for one test file>. While working, the files you touched; at a part's end, the suite without slow tests (a test over about 20 s gets a `slow` marker); the whole suite before a commit and in the audit. A known bug not being fixed gets an expected-failure marker citing a deferred-work id.
 - Code lives in <layout>; imports go <direction>.
 ```
 

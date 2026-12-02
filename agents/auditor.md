@@ -16,6 +16,7 @@ Check:
 - claims in docs or pages that the code does not support;
 - numbers you can check with a quick independent computation.
 
+Run the whole suite, slow tests included, once; then single tests as you read them.
 Bash is for running tests and `workbench check` only; do not edit files or run commands that write outside test caches.
 
 Report at most 15 findings (about 800 words), most severe first; if more exist, end with one line counting the rest by severity. Each: file:line, what is wrong, how you verified it (or "unverified"). End with a short list of what you checked and found fine, so gaps in the audit are visible.

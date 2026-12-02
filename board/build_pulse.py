@@ -3,8 +3,9 @@
 
 The dashboard launches a build session with --settings naming this hook, and sets WORKBENCH_NOTE (the build note) and
 WORKBENCH_PULSE (a json file); without them it does nothing. After every tool call it records what was just done (and the last test summary)
-in the pulse file, which the dashboard shows. When the build note has not changed for NUDGE_MIN minutes, it adds a line
-to the session's context asking it to update the note's ticks and Status line, at most once per NUDGE_MIN minutes.
+in the pulse file, which the dashboard shows. When the build note has not changed for NUDGE_MIN minutes and a part is being built
+(a Status: building line), it adds a line to the session's context asking it to update the note's ticks and Status line,
+at most once per NUDGE_MIN minutes and UNANSWERED times in a row without a note change.
 
 Context handoff: once the session's context passes CTX_LIMIT tokens, it asks the session (once) to finish the statement it
 is on, write a Resume: line in the note's ## Next and end its turn. Run as a Stop hook (--stop), it then flags
@@ -20,6 +21,7 @@ from pathlib import Path
 
 NUDGE_MIN = 10        # the note is untouched this long
 TEST_MIN = 5         # or tests passed this long ago and the note has not changed since
+UNANSWERED = 2       # reminders in a row with no note change before they stop
 CTX_LIMIT = 120_000  # tokens in context before the session hands off to a fresh one
 HANDOFF = ("Your context is at {k}k tokens, so this part continues in a fresh session that starts by itself. Finish the statement "
            "you are on (if a long run is in flight, wait for it to end first; do not start a new one), then: tick what passes, fill "
@@ -148,7 +150,13 @@ def main() -> None:
     tests_at = st.get("tests_at", 0)
     after_tests = "passed" in st.get("tests", "") and tests_at > note_at and now - tests_at > TEST_MIN * 60
     gap = (TEST_MIN if after_tests else NUDGE_MIN) * 60
-    stale = (after_tests or now - note_at > NUDGE_MIN * 60) and now - old.get("nudged", 0) > gap
+    # a reminder only while a part is being built (a fix or one-off session has no statements to tick), and at most
+    # UNANSWERED times in a row: a session that is waiting on a long run has nothing to write
+    building = not n.exists() or "Status: building" in n.read_text(errors="replace")
+    unanswered = 0 if note_at > old.get("nudged", 0) else old.get("unanswered", 0)
+    stale = (building and unanswered < UNANSWERED and (after_tests or now - note_at > NUDGE_MIN * 60)
+             and now - old.get("nudged", 0) > gap)
+    st["unanswered"] = unanswered + 1 if stale else unanswered
     if stale:
         st["nudged"] = now
     tokens = context_tokens(ev.get("transcript_path"))
@@ -166,8 +174,8 @@ def main() -> None:
         if after_tests:
             msg += " since before the last passing test run"
         print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext":
-              msg + ". The user follows the build from it. Now, in one edit: tick each statement whose test passes, "
-              "and set Status: to what you are doing, in one line. Then carry on."}}))
+              msg + ". The user follows the build from it. Edit only the lines that changed (the Edit tool; never rewrite the "
+              "note whole): tick each statement whose test passes, and set Status: to what you are doing, in one line. Then carry on."}}))
 
 
 if __name__ == "__main__":

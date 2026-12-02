@@ -12,4 +12,4 @@ Goal: a short list of the questions that block building $ARGUMENTS, on the board
 - Add each question to docs/decisions.yaml as `status: draft` with id, group, title, question, a one-line `why` (what goes wrong if it is left undecided) and `depends`. Set `board.title` and `board.lede`.
 - Few questions that block building beat many that do not. In your reply, name what you think is not worth a card and the default you would use, so the user can disagree.
 
-Stop when the drafts are on the board (the dashboard's Decisions tab renders the yaml on every request). The user keeps, drops, rewords and adds there, presses Send, then /workbench:record.
+Stop when the drafts are on the board (the dashboard's Cards view, /cards, renders the yaml on every request). The user keeps, drops, rewords and adds there, presses Send, then /workbench:record.

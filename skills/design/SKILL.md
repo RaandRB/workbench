@@ -12,7 +12,7 @@ Goal: docs/designs/YYYY-MM-DD-<slug>.md, the software plan the brief and build f
 - Where each new piece goes (module, file), its public interface, and what existing code it calls instead of rewriting.
 - What existing code changes, and what becomes dead or duplicate and is deleted in the same build, with its tests.
 - The tests that pin the work: one truth test per behaviour that matters (known input, known answer), not one per helper.
-- As long as the work needs: a small change gets a short design. Do not build for deferred items beyond not blocking the ids the cards cite.
+- As long as the work needs: a small change gets a short design. Figures, tables, equations or a mermaid diagram where they make the plan clearer. Do not build for deferred items beyond not blocking the ids the cards cite.
 - A choice the plan needs that no decided card settles is not settled here. Add it to docs/decisions.yaml as a `status: draft` card (as scope does), with a `why` that names what it blocks, and list it under `## Not yet decided` with its card id. The user keeps or drops it on the board; kept cards go through research and record like any other.
 - Give it to the `reviewer` agent. Put its points in a `## Review` section with their substance; change the design where they convince you.
 

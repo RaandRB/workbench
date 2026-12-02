@@ -36,7 +36,7 @@ In a project:
 |---|---|---|---|---|
 | **Frame** | `/workbench:frame` | `docs/charter.md`, README stages, SPEC skeleton | `workbench check` | answer its questions |
 | **Decide** | `/workbench:scope` | draft questions in `docs/decisions.yaml` | | keep, drop, reword |
-| | `/workbench:research` | options, evidence, a recommendation | challenger | choose |
+| | `/workbench:research` | an explainer page per question (any form: text, maths, figures, tables), options, a recommendation | challenger | choose |
 | | `/workbench:record` | your choices applied everywhere | `workbench check` | |
 | **Plan** | `/workbench:design` | `docs/designs/<name>.md`: placement, reuse, deletions | reviewer | |
 | | `/workbench:brief` | `docs/briefs/<name>.md`: the page you approve | | **Approve**, or comment |

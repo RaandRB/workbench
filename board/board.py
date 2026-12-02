@@ -188,6 +188,13 @@ def state_key() -> str:
 #   audit       "## Audit after part k", one section per audit
 
 CARD = re.compile(r"(?<![§\w.])([A-Z]\d{1,2})\b(?!\.\d)")
+CARD_RANGE = re.compile(r"(?<![§\w.])([A-Z])(\d{1,2})\s*(?:to|-|–)\s*\1?(\d{1,2})\b")
+
+
+def card_ids(text: str) -> list[str]:
+    """Card ids in a line, with ranges ('S1 to S6', 'S1-S6') spelled out."""
+    text = CARD_RANGE.sub(lambda m: ", ".join(f"{m[1]}{i}" for i in range(int(m[2]), int(m[3]) + 1)), text)
+    return list(dict.fromkeys(CARD.findall(text)))
 
 
 def parts(brief: str) -> list[tuple[int, str]]:
@@ -520,7 +527,7 @@ def part_cards(brief: str) -> dict[int, list[str]]:
     out: dict[int, list[str]] = {}
     for m in re.finditer(r"^## Part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", brief, re.M | re.S):
         if (c := re.search(r"^\*{0,2}Cards?:?\*{0,2}:?\s*(.+)$", m[2], re.M)):
-            out[int(m[1])] = list(dict.fromkeys(CARD.findall(c[1])))
+            out[int(m[1])] = card_ids(c[1])
     for ps, ids in card_table(brief):
         for k in ps:
             out.setdefault(k, [])
@@ -719,6 +726,23 @@ def side_map(doc, by_id, ws) -> str:
                 (impl if p <= built else unbuilt).update(ids)
                 if p > min(built, upto):
                     unaudited.update(ids)
+            brief_txt = (ROOT / w["brief"]).read_text(encoding="utf-8")
+            n = part_count(w)[1]
+            head = re.split(r"^## Part \d", brief_txt, maxsplit=1, flags=re.M)[0]
+            whole = set(card_ids(c[1])) if (c := re.search(r"\bCards:\s*([^\n]+(?:\n(?!\s*\n)[^\n]+)*)", head)) else set()
+            whole -= {i for ids in pcs.values() for i in ids}
+            # cards the brief takes as a whole and no part lists (an architecture card): built with the last part
+            (impl if built >= n else unbuilt).update(whole)
+            if built < n or upto < n:
+                unaudited.update(whole)
+            # cards a fix section carried (decided during the fixes, so no part lists them): built once that section is done
+            note_txt = (ROOT / w["build"]).read_text(encoding="utf-8")
+            for f in re.finditer(r"^## Fixes after part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", note_txt, re.M | re.S):
+                if re.search(r"^Status:\s*\**done", f[2], re.M):
+                    ids = {i for i in card_ids(f[2]) if i in by_id} - {i for ids in pcs.values() for i in ids}
+                    impl.update(ids)
+                    if upto <= int(f[1]):
+                        unaudited.update(ids)
     impl -= unbuilt
     audited = impl - unaudited
     def tok(d):

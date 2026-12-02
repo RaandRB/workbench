@@ -1,7 +1,7 @@
 ---
 name: revise
 description: "Answer the user's comments on a brief: reply in the thread and make the changes they ask for in the brief."
-argument-hint: "[audit] brief path in docs/briefs/"
+argument-hint: "[audit|questions] brief path in docs/briefs/"
 disable-model-invocation: true
 model: sonnet
 ---
@@ -12,4 +12,4 @@ For each `## Comment` not yet followed by a `## Reply`: answer a question in pla
 
 Append one `## Reply YYYY-MM-DD HH:MM` after the last comment with the answers and what changed, linking sections of the brief. Reply with the thread's link.
 
-If the first argument is `audit`, read [audit.md](audit.md) and follow it instead of the above.
+If the first argument is `audit`, read [audit.md](audit.md) and follow it instead of the above. If it is `questions`, read [questions.md](questions.md) and follow it instead.

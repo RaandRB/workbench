@@ -58,13 +58,17 @@ An explainer is either markdown (TeX, mermaid, tables and images work) or a self
 
 ## The dashboard
 
-![The Now page: the project's stages, the phase rail with the open phase's steps, and what waits on you](docs/dashboard.png)
+![The Now page: the running session, the project's stages, the phase rail with the open phase's steps, and what waits on you](docs/dashboard-now.png)
 
 The Now page shows the framework as a rail read left to right. The open phase lists its steps; the others fold to their names. A chip marks each step where you act, and a running session is described in plain words, for example "Audit findings being fixed".
 
 - **Now:** the running session, the stages, the rail, what waits on you with the button that starts the next step, and the parts of the current brief with progress and audits.
-- **Cards:** the decisions from `docs/decisions.yaml`, where you keep, drop and choose, then Send.
-- **Library:** the explainers, briefs, designs, builds and audits.
+- **Cards:** the decisions from `docs/decisions.yaml`, where you keep, drop and choose, then Send. A decided card shows its choice, its explainer pages, the audit findings on it, and where it was built and tested.
+- **Library:** the explainers (with the cards each one explains), briefs, designs, builds, audits and the project's pages.
+
+![A decided card: its choice, buttons for its explainer pages, audit findings, and the code and tests that carry it](docs/dashboard-cards.png)
+
+![The Library: documents by step, and the explainers with the cards they explain](docs/dashboard-library.png)
 
 Build sessions keep a build note, which the dashboard reads. A hook keeps a pulse file and, only while a part is building, reminds the session to tick its note (at most twice unanswered).
 
@@ -78,7 +82,7 @@ A brief too large for one session is cut into `## Part k` sections. Each build s
 
 | Opus: judgment that is costly to get wrong | Sonnet: work against something decided |
 |---|---|
-| frame, research, design, the auditor | scope, record, brief, build, spec, the challenger, the reviewer |
+| frame, research, design, the auditor | setup, scope, record, brief, build, audit, revise, spec, the challenger, the reviewer |
 
 The model is the `model:` line in each skill and agent; the dashboard passes it with `--model`.
 
@@ -91,7 +95,7 @@ agents/           challenger, reviewer, auditor (read-only)
 board/            board.py (dashboard, init, check; one file, run by uv), decisions.js, style.css
 evals/            fixed scenarios for the rules that matter most
 bin/workbench     the dashboard command
-docs/             this README's diagram and screenshot
+docs/             this README's diagram and screenshots
 ```
 
 Edits to the plugin take effect after `/reload-plugins`. MIT licensed.

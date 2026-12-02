@@ -8,10 +8,17 @@ in the pulse file, which the dashboard shows. When the build note has not change
 at most once per NUDGE_MIN minutes and UNANSWERED times in a row without a note change.
 
 Context handoff: once the session's context passes CTX_LIMIT tokens, it asks the session (once) to finish the statement it
-is on, write a Resume: line in the note's ## Next and end its turn. Run as a Stop hook (--stop), it then flags
-WORKBENCH_RELAUNCH and ends the claude process; the launch script sees the flag and starts a fresh session on the same part.
+is on, write a Resume: line in the note's ## Next and end its turn. Run as a Stop hook (--stop), it decides whether a fresh
+session carries on by itself: after a context handoff; after the session wrote a new Resume: at a natural boundary (an
+earlier part's leftovers done); or after it finished its part when no audit is due next. It then writes the next session's
+prompt to WORKBENCH_RELAUNCH and ends the claude process; the launch script reads the flag and starts that session. Open
+questions for the user, or the user typing in the session, stop the chain.
+
+Note guard: after every tool call it keeps a copy of the build note; a write that drops sections (a whole-note rewrite
+gone wrong) is undone from the copy and the session is told to redo its change with Edit.
 """
 import json
+import shutil
 import os
 import re
 import subprocess
@@ -23,7 +30,7 @@ from pathlib import Path
 NUDGE_MIN = 10        # the note is untouched this long
 TEST_MIN = 5         # or tests passed this long ago and the note has not changed since
 UNANSWERED = 2       # reminders in a row with no note change before they stop
-CTX_LIMIT = int(os.environ.get("WORKBENCH_CTX_LIMIT") or 120_000)  # tokens in context before the session hands off (set per model with --env)
+CTX_LIMIT = int(os.environ.get("WORKBENCH_CTX_LIMIT") or 200_000)  # tokens in context before the session hands off (set per model with --env)
 HANDOFF = ("Your context is at {k}k tokens, so this part continues in a fresh session that starts by itself. Finish the statement "
            "you are on (if a long run is in flight, wait for it to end with one blocking wait, not repeated checks; do not start a new one), then: tick what passes, fill "
            "## Record, rewrite ## Next with 'Next part' still at this part and a 'Resume:' line saying what is left, the first "
@@ -77,13 +84,89 @@ def context_tokens(lines: list[str]) -> int:
     return 0
 
 
-def has_resume(note: str) -> bool:
+def next_body(text: str) -> str:
+    m = re.search(r"^## Next\b(.*?)(?=^## |\Z)", text, re.M | re.S)
+    return m[1] if m else ""
+
+
+def resume_text(text: str) -> str:
+    m = re.search(r"^\s*-?\s*Resume:(.*)$", next_body(text), re.M)
+    return m[1].strip() if m else ""
+
+
+def next_part(text: str) -> tuple[int, int] | None:
+    m = re.search(r"^Next part:\s*(\d+)\s*of\s*(\d+)", next_body(text), re.M)
+    return (int(m[1]), int(m[2])) if m else None
+
+
+def open_empty(text: str) -> bool:
+    """No question waits on the user: no Open line, or one that says nothing/none, with no items under it."""
+    body = next_body(text)
+    m = re.search(r"^\s*-?\s*Open:(.*?)(?=^\s*-\s+\w+:|\Z)", body, re.M | re.S)
+    if not m:
+        return True
+    head, rest = (m[1].split("\n", 1) + [""])[:2]
+    return bool(re.match(r"\s*(nothing|none|no open)\b", head, re.I)) and not re.search(r"^\s*\d+\.\s", rest, re.M)
+
+
+def audit_due(note_text: str, k: int, n: int) -> bool:
+    """An audit falls after part k: the brief's 'Audits after parts:' line names it, or k is the last part."""
+    if k >= n:
+        return True
     try:
-        text = Path(note).read_text(encoding="utf-8")
+        brief = Path(b).read_text(encoding="utf-8") if (b := brief_of(note_text)) else ""
+    except OSError:
+        return True
+    a = re.search(r"^Audits after parts?:\s*([\d,\s and]+)", brief, re.M)
+    return bool(a and k in {int(x) for x in re.findall(r"\d+", a[1])})
+
+
+def brief_of(note_text: str) -> str | None:
+    m = re.search(r"^Brief:\s*\[?([^\]\s()]+\.md)", note_text, re.M)
+    return m[1] if m else None
+
+
+def user_spoke(path: str | None) -> bool:
+    """The user typed in this session after its opening prompt: they are at the keyboard, so no relaunch on their behalf."""
+    n = 0
+    try:
+        with open(path or "", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                if '"type":"user"' not in ln.replace(" ", ""):
+                    continue
+                try:
+                    o = json.loads(ln)
+                except ValueError:
+                    continue
+                c = (o.get("message") or {}).get("content")
+                if o.get("type") == "user" and isinstance(c, str) and not o.get("isMeta") and not c.lstrip().startswith("<"):
+                    n += 1
     except OSError:
         return False
-    m = re.search(r"^## Next\b(.*?)(?=^## |\Z)", text, re.M | re.S)
-    return bool(m and re.search(r"^\s*-?\s*Resume:", m[1], re.M))
+    return n > 0
+
+
+def headings(text: str) -> int:
+    return len(re.findall(r"^## ", text, re.M))
+
+
+def guard_note(note: Path, pulse: Path) -> str:
+    """Undo a write that cut sections out of the build note; keep the copy current otherwise. Returns a message or ''."""
+    snap = pulse.with_suffix(".note")
+    if not note.exists():
+        return ""
+    cur = note.read_text(encoding="utf-8", errors="replace")
+    if snap.exists():
+        old = snap.read_text(encoding="utf-8", errors="replace")
+        if headings(cur) < headings(old) or len(cur) < 0.6 * len(old):
+            bad = pulse.with_suffix(".cut")
+            bad.write_text(cur, encoding="utf-8")
+            shutil.copyfile(snap, note)
+            return (f"Your last write cut the build note {note} from {headings(old)} sections to {headings(cur)}, so it was "
+                    f"put back as it was before that write (what you wrote is in {bad}). Make the change again with the Edit "
+                    "tool on just the lines that change; never rewrite the note whole.")
+    snap.write_text(cur, encoding="utf-8")
+    return ""
 
 
 def claude_pid() -> int | None:
@@ -103,26 +186,45 @@ def claude_pid() -> int | None:
 
 
 def on_stop() -> None:
-    """Stop hook: after a context handoff was asked for, relaunch once Resume is written, else ask for it once."""
+    """Stop hook: start a fresh session by itself when the work can go on without the user (see the module doc)."""
     note, pulse, flag = (os.environ.get(k) for k in ("WORKBENCH_NOTE", "WORKBENCH_PULSE", "WORKBENCH_RELAUNCH"))
     if not (note and pulse and flag):
         return
     try:
         ev = json.load(sys.stdin)
         st = json.loads(Path(pulse).read_text())
+        text = Path(note).read_text(encoding="utf-8")
     except (OSError, ValueError):
         return
-    if st.get("handoff") != ev.get("session_id"):
-        return
-    if has_resume(note):
-        Path(flag).parent.mkdir(parents=True, exist_ok=True)
-        Path(flag).write_text(str(time.time()))
-        if (pid := claude_pid()):                      # end the session a moment after this hook returns
-            subprocess.Popen(["sh", "-c", f"sleep 2; kill -TERM {pid}"], start_new_session=True,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    elif not ev.get("stop_hook_active"):
+    sid = ev.get("session_id")
+    asked = st.get("handoff") == sid                   # the context handoff was asked of this session
+    resume = resume_text(text)
+    if asked and not resume and not ev.get("stop_hook_active"):
         print(json.dumps({"decision": "block", "reason": "Context handoff pending: write the Resume: line in ## Next now "
                           "(or, if a run is in flight, keep waiting on it and hand off when it ends)."}))
+        return
+    if not open_empty(text):
+        return                                         # a question waits on the user
+    if not asked and user_spoke(ev.get("transcript_path")):
+        return                                         # the user is in this session: they decide what comes next
+    np = next_part(text)
+    start = st.get("start_part") if st.get("session") == sid else None
+    advanced = bool(np and start and np[0] > start)
+    if asked or (resume and resume != (st.get("start_resume") or "")):
+        go = True                                      # a handoff, by the hook or at a boundary the session chose
+    elif advanced and np and not resume:
+        go = not audit_due(text, np[0] - 1, np[1])      # the part is done: the next one starts unless an audit comes first
+    else:
+        go = False
+    if not go:
+        return
+    brief = brief_of(text)
+    prompt = f"/workbench:build {brief}" + (f" part {np[0]} of {np[1]}" if np else "") if brief else ""
+    Path(flag).parent.mkdir(parents=True, exist_ok=True)
+    Path(flag).write_text(prompt)
+    if (pid := claude_pid()):                          # end the session a moment after this hook returns
+        subprocess.Popen(["sh", "-c", f"sleep 2; kill -TERM {pid}"], start_new_session=True,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 def main() -> None:
@@ -137,11 +239,21 @@ def main() -> None:
     what = inp.get("file_path") or inp.get("description") or inp.get("command") or ""
     what = f"{tool}: {str(what).splitlines()[0][:100]}" if what else tool
     p = Path(pulse)
+    p.parent.mkdir(parents=True, exist_ok=True)
     try:
         old = json.loads(p.read_text())
     except (OSError, ValueError):
         old = {}
     now = time.time()
+    sid = ev.get("session_id")
+    if old.get("session") != sid:                      # this session's starting point, for the Stop hook
+        try:
+            t = Path(note).read_text(encoding="utf-8")
+        except OSError:
+            t = ""
+        np = next_part(t)
+        old = dict(old, session=sid, start_part=np[0] if np else None, start_resume=resume_text(t))
+    guarded = guard_note(Path(note), p)
     st = dict(old, at=now, what=what, repeat=old.get("repeat", 0) + 1 if old.get("what") == what else 1)
     lines = tail(ev.get("transcript_path"))
     said, said_at = last_said(lines)
@@ -170,9 +282,9 @@ def main() -> None:
         st["handoff"] = ev.get("session_id")
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(st))
-    if handoff:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse",
-              "additionalContext": HANDOFF.format(k=tokens // 1000)}}))
+    if guarded or handoff:
+        msg = " ".join(x for x in (guarded, HANDOFF.format(k=tokens // 1000) if handoff else "") if x)
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": msg}}))
     elif stale:
         mins = int((now - note_at) / 60) if note_at else None
         msg = (f"The build note {note} has not changed for {mins} minutes" if mins is not None else f"There is no build note at {note} yet")

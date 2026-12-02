@@ -2590,11 +2590,14 @@ def launch(action: str, arg: str) -> str:
         pre += (f"export WORKBENCH_NOTE={shlex.quote(str(STEPS['builds'] / name))}\n"
                 f"export WORKBENCH_PULSE={shlex.quote(str(STATE / 'pulse' / (name + '.json')))}\n")
         cmd = cmd.replace("claude ", f"claude --settings {shlex.quote(str(script.with_suffix('.json')))} ", 1)
-        if action == "build":                       # a context handoff (build_pulse.py) flags a relaunch: a fresh session on the same part
+        if action == "build":                       # build_pulse.py's Stop hook flags a relaunch: a fresh session
             flag = shlex.quote(str(STATE / "relaunch" / name))
             pre += f"export WORKBENCH_RELAUNCH={flag}\n"
-            cmd = (f"for n in 1 2 3 4 5 6; do\n  rm -f {flag}\n  {cmd}\n  [ -f {flag} ] || break\n"
-                   f"  echo; echo \"Context handoff: starting a fresh session on the same part ($n)\"; sleep 3\ndone\nrm -f {flag}")
+            # the flag holds the next session's prompt (the same part after a handoff, the next part after a finished one)
+            run = cmd.replace(shlex.quote(prompt), '"$prompt"')
+            cmd = (f"prompt={shlex.quote(prompt)}\nfor n in $(seq 1 12); do\n  rm -f {flag}\n"
+                   f"  {run}\n  [ -s {flag} ] || break\n  prompt=$(cat {flag})\n"
+                   f"  echo; echo \"Handoff ($n): a fresh session starts: $prompt\"; sleep 3\ndone\nrm -f {flag}")
     post = f"rm -f {mark}\n" if mark else ""
     script.write_text(f"#!/bin/bash\ncd {shlex.quote(str(ROOT))}\n{exports}{pre}{cmd}\n{post}exec bash -l\n", encoding="utf-8")
     script.chmod(0o755)

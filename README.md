@@ -74,7 +74,7 @@ Build sessions keep a build note, which the dashboard reads. A hook keeps a puls
 
 Questions a session leaves for you go as numbered items under the Open line of the note's `## Next`. The dashboard shows each with an answer box; answers and your questions about an item go to `.workbench/answers/<note>`. `/workbench:revise questions` replies to your questions, and the next build session acts on your answers.
 
-It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--env NAME=value` passes a variable to launched sessions (`--env WORKBENCH_CTX_LIMIT=400000` moves the context handoff point for a larger-context model; the default is 120k tokens).
+It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--env NAME=value` passes a variable to launched sessions (`--env WORKBENCH_CTX_LIMIT=400000` moves the context handoff point; the default is 200k tokens).
 
 The same command serves sessions:
 
@@ -88,7 +88,7 @@ The same command serves sessions:
 
 ## Large work: parts
 
-A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. A session whose context fills up writes `Resume:` there and a fresh session continues the same part (up to six times). A statement you defer is marked `[~]` with its deferred-work id and counts as closed. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
+A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. Sessions hand off by themselves, without a button: when the context passes 200k tokens (`WORKBENCH_CTX_LIMIT`), the hook asks the session to write `Resume:` and a fresh session continues the same part; a session that finishes an earlier part's leftovers writes `Resume:` for its own part and ends, so the part starts in a clean context; and a finished part is followed by the next one unless an audit is due. A question for the user under Open, or the user typing in the session, stops the chain (at most 12 sessions per launch). A write that cuts sections out of the build note is undone by the hook. A statement you defer is marked `[~]` with its deferred-work id and counts as closed. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
 
 ## Models
 
@@ -106,6 +106,7 @@ skills/           one folder per step; setup holds the CLAUDE.md template
 agents/           challenger, reviewer, auditor (read-only)
 board/            board.py (dashboard, init, check; one file, run by uv), decisions.js, style.css
 evals/            fixed scenarios for the rules that matter most
+TODO.md           plugin work not done yet
 bin/workbench     the dashboard command
 docs/             this README's diagram and screenshots
 ```

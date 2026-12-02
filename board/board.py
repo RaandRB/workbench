@@ -2210,7 +2210,15 @@ const P = document.getElementById("cardpanel"), esc = s => String(s ?? "").repla
 const sec = (h, body) => body ? '<section><h4>' + h + '</h4>' + body + '</section>' : "";
 const link = id => TRAILS[id] ? '<a class="cid" href="/cards?c=' + id + '" data-card="' + id + '">' + id + '</a> <span class="pt-t">' + esc(TRAILS[id].title) + '</span>' : esc(id);
 const stem = p => p.split("/").pop().replace(/\.md$/, "");
-const math = el => { if (self.renderMathInElement) renderMathInElement(el, {delimiters: [{left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false}); else addEventListener("load", () => math(el), {once: true}); };
+let katexP = null;
+const katexLoad = () => katexP || (katexP = new Promise(ok => {
+  const cdn = "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/";
+  if (!document.querySelector('link[href*="katex"]')) document.head.insertAdjacentHTML("beforeend", '<link rel="stylesheet" href="' + cdn + 'katex.min.css">');
+  if (document.querySelector('script[src*="auto-render"]')) { addEventListener("load", ok, {once: true}); return; }
+  const add = src => new Promise(r => { const s = document.createElement("script"); s.src = src; s.onload = r; document.head.appendChild(s); });
+  add(cdn + "katex.min.js").then(() => add(cdn + "contrib/auto-render.min.js")).then(ok);
+}));
+const math = el => { if (self.renderMathInElement) renderMathInElement(el, {delimiters: [{left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false}); else katexLoad().then(() => self.renderMathInElement && math(el)); };
 function render(id) {
   const t = TRAILS[id]; if (!t) return "";
   const code = t.code.map(([f, s]) => '<li><code>' + esc(f) + '</code> ' + s.map(x => '<span class="sym">' + esc(x) + '</span>').filter(x => !x.includes(">module<")).join(" ") + '</li>').join("");
@@ -2249,9 +2257,10 @@ function show(id, push) {
   P.innerHTML = '<header><span class="pid">' + id + '</span><span class="pstat ' + esc(t.status) + '">' + esc(t.status) + '</span>' +
     '<button type="button" class="pclose" aria-label="Close">×</button></header><h3>' + esc(t.title) + '</h3>' + render(id) +
     '<p class="pfoot"><a href="/cards?c=' + id + '">Open in Cards</a></p>';
+  const swap = !P.hidden;
   P.hidden = false; P.scrollTop = 0; document.body.classList.add("panel-open"); math(P);
   P.querySelector(".pclose").onclick = close;
-  if (push) history.pushState({c: id}, "", url(id));
+  if (push) history[swap ? "replaceState" : "pushState"]({c: id}, "", url(id));
   return true;
 }
 function hide() { P.hidden = true; document.body.classList.remove("panel-open"); }

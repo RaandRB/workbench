@@ -8,7 +8,7 @@ model: opus
 
 Goal: docs/designs/YYYY-MM-DD-<slug>.md, the software plan the brief and build follow, so the work adds what it needs and leaves nothing to refactor or clean up later.
 
-- Read the cards, the SPEC sections they touch, and the code as it is now. No production code.
+- Read the cards (`workbench card <ids>`; never docs/decisions.yaml whole), the SPEC sections they touch, and the code as it is now. No production code.
 - Where each new piece goes (module, file), its public interface, and what existing code it calls instead of rewriting.
 - What existing code changes, and what becomes dead or duplicate and is deleted in the same build, with its tests.
 - The tests that pin the work: one truth test per behaviour that matters (known input, known answer), not one per helper.

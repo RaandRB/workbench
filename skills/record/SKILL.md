@@ -7,6 +7,7 @@ model: sonnet
 
 Goal: the repo says what the user decided, everywhere, and nothing more.
 
+- Cards: `workbench card --list` (one line each: id, status, title, choice) and `workbench card <ids>` (those cards as written, with their line range in docs/decisions.yaml); read and edit only those lines, never the whole file.
 - Read .workbench/inbox.md (or the text the user pasted). Say its timestamp and summarise it before changing anything.
 - Drafts: DROP deletes the card; KEEP adds `kept: YYYY-MM-DD` and leaves it a draft for research. Rewordings and "Questions to add" become draft edits or new drafts.
 - Choices: `status: decided`, `choice: "key, short label (YYYY-MM-DD)"`, `supersedes` (exact phrases the choice makes wrong anywhere in README, SPEC or docs/*.md), `touches` (SPEC sections that must cite the card). Fix those places.

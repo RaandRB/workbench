@@ -134,7 +134,7 @@ def stages(doc):
             out.append(cur)
         elif ln.startswith("## "):
             cur = None
-        elif cur is not None and (m := re.match(r"\s*- \[([ xX])\] (.*)", ln)):
+        elif cur is not None and (m := re.match(r"\s*- \[([ xX~])\] (.*)", ln)):
             cur[1].append((m[1] != " ", re.sub(r"\x60([^\x60]+)\x60", r"\1", m[2])))
     return [s for s in out if s[1]]
 
@@ -280,8 +280,8 @@ def stage_items(readme: str, brief: str) -> list[str]:
     for m in re.finditer(r"^### ([^\n]+)\n(.*?)(?=^##|\Z)", readme, re.M | re.S):
         key = m[1].split(":")[0].strip()
         if key and title.startswith(key):
-            return re.findall(r"^- \[[ xX]\] (.+)$", m[2], re.M)
-    return re.findall(r"^- \[[ xX]\] (.+)$", readme, re.M)
+            return re.findall(r"^- \[[ xX~]\] (.+)$", m[2], re.M)
+    return re.findall(r"^- \[[ xX~]\] (.+)$", readme, re.M)
 
 
 def item_states(brief: str, note: str | None, audit: str | None, items: list[tuple[bool, str]]) -> list[str]:
@@ -308,7 +308,7 @@ def item_states(brief: str, note: str | None, audit: str | None, items: list[tup
 def note_parts(note: str) -> dict[int, list[bool]]:
     """Build note: part -> its statements, ticked or not."""
     secs = {int(m[1]): m[2] for m in re.finditer(r"^## Part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", note, re.M | re.S)}
-    return {k: [t != " " for t in re.findall(r"^\s*- \[([ xX])\]", s, re.M)] for k, s in secs.items()}
+    return {k: [t != " " for t in re.findall(r"^\s*- \[([ xX~])\]", s, re.M)] for k, s in secs.items()}
 
 
 def next_part(note: str) -> int | None:
@@ -577,7 +577,7 @@ def fixes(note: str, k: int) -> tuple[str, list[dict]]:
     st = re.search(r"^Status:\s*(.+)$", m[1], re.M)
     out = []
     for ln in m[1].splitlines():
-        x = re.match(r"- (?:\[([ xX])\] )?(.*)", ln)
+        x = re.match(r"- (?:\[([ xX~])\] )?(.*)", ln)
         if not x:
             if out and ln.startswith((" ", "\t")) and ln.strip():
                 out[-1]["detail"].append(ln)
@@ -802,18 +802,8 @@ def build_progress(brief, note, audit=None, after=None, ids_only=False):
         return ""
     txt = (ROOT / note).read_text(encoding="utf-8") if note else ""
     secs = {int(m[1]): m[2] for m in re.finditer(r"^## Part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", txt, re.M | re.S)}
-    def items(sec):                                  # [done, text, sub-steps]; an indented checkbox is a sub-step
-        out = []
-        for ln in sec.splitlines():
-            if (m := re.match(r"(\s*)- \[([ xX])\] (.*)", ln)):
-                if m[1] and out:
-                    out[-1][2].append([m[2] != " ", m[3]])
-                else:
-                    out.append([m[2] != " ", m[3], []])
-            elif out and ln.startswith("  ") and ln.strip():   # continuation: of the last sub-step if there is one
-                (out[-1][2][-1] if out[-1][2] else out[-1])[1] += " " + ln.strip()
-        return out
-    rows = {k: items(secs.get(k, "")) for k, _ in parts}
+    ni = note_items(txt)
+    rows = {k: ni.get(k, []) for k, _ in parts}
     btxt = (ROOT / brief).read_text(encoding="utf-8")
     waits = waiting(btxt, {c["id"]: c.get("status", "open") for c in load()["decisions"]})
     audits = set(audit_plan(btxt, None, None)["due"])
@@ -824,7 +814,7 @@ def build_progress(brief, note, audit=None, after=None, ids_only=False):
     pc = part_cards(btxt)
     latest = (rel(ROOT / audit), max(audited)) if audited else None
     full = lambda k: bool(rows[k]) and all(it[0] for it in rows[k])
-    cur = next((k for k, _ in parts if not full(k)), None)
+    cur = (active_part(txt)[0] if txt else None) or next((k for k, _ in parts if not full(k)), None)
     cells, n_done, seen = [], 0, set()
     for k, title in parts:
         its = rows[k]
@@ -879,7 +869,10 @@ def live_text(d: dict) -> tuple[str, str, str]:
     what = d["said"] or (d["what"].split(": ", 1)[-1][:70] if d["what"] else "waiting for its first step")
     ticks = f'{d["title"].split(":")[0]}: {d["done"]}/{d["total"]} ticked' if d["total"] else d["title"]
     ago_ = lambda s: "" if s is None else f"{s}s ago" if s < 60 else f"{s // 60} min ago"
-    return what, ticks, " · ".join(x for x in (ago_(d["since"]), f'tests: {d["tests"]} ({ago_(d["tests_since"])})' if d["tests"] else "") if x)
+    step = (f'same step {d["repeat"]} times in a row, last {ago_(d["since"])} (waiting on a run?)' if d["repeat"] >= 3
+            else f'last step {ago_(d["since"])}' if d["since"] is not None else "")
+    said = f'said {ago_(d["said_since"])}' if d["said"] and d["said_since"] is not None and d["said_since"] >= 120 else ""
+    return what, ticks, " · ".join(x for x in (said, step, f'tests: {d["tests"]} ({ago_(d["tests_since"])})' if d["tests"] else "") if x)
 
 
 def live(brief, action):
@@ -901,20 +894,20 @@ def pulse_file(brief: str, action: str) -> Path:
 
 
 def headless(action: str, brief: str) -> bool:
-    """The session runs as claude -p under its launch script (no terminal to close): it ends by itself."""
+    """The session runs as claude -p under its launch script (no terminal to close): it ends by itself. Reads the
+    launch script's children from /proc/<pid>/task/<pid>/children instead of scanning every process."""
     try:
         pid = (STATE / "running" / f"{action}--{Path(brief).name}").read_text().split()[0]
-        for d in Path("/proc").iterdir():
-            if d.name.isdigit():
-                try:
-                    if (d / "stat").read_text().rsplit(")", 1)[1].split()[1] == pid:
-                        argv = (d / "cmdline").read_bytes().split(b"\0")
-                        if any(Path(a.decode()).name == "claude" for a in argv[:2]) and b"-p" in argv:
-                            return True
-                except (OSError, IndexError):
-                    pass
+        kids = Path(f"/proc/{pid}/task/{pid}/children").read_text().split()
     except (OSError, IndexError):
-        pass
+        return False
+    for k in kids:
+        try:
+            argv = Path(f"/proc/{k}/cmdline").read_bytes().split(b"\0")
+        except OSError:
+            continue
+        if any(Path(a.decode(errors="replace")).name == "claude" for a in argv[:2]) and b"-p" in argv:
+            return True
     return False
 
 
@@ -932,16 +925,21 @@ def pulse_data(brief: str, action: str) -> dict:
         secs = [x for x in secs if x[0].startswith("Fixes")][-1:]
     else:
         secs = [x for x in secs if x[0].startswith("Part")]
-    ticks = lambda sec: re.findall(r"^- \[([ xX])\]", sec[1], re.M)
-    sec = next((x for x in secs if " " in ticks(x) or not ticks(x)), secs[-1] if secs else None)
+    ticks = lambda sec: re.findall(r"^- \[([ xX~])\]", sec[1], re.M)
+    act = active_part(note.read_text(encoding="utf-8"))[0] if action != "fix" and note.exists() else None
+    sec = (next((x for x in secs if x[0].startswith(f"Part {act}:")), None) if act else None) or \
+        next((x for x in secs if " " in ticks(x) or not ticks(x)), secs[-1] if secs else None)
     t = ticks(sec) if sec else []
     status = re.search(r"^Status:\s*(.+)$", sec[1], re.M) if sec else None
     now = time.time()
     note_at = note.stat().st_mtime if note.exists() else 0
     due = max(note_at, p.get("nudged", 0)) + NUDGE_MIN * 60       # the hook's rule: nudge when both the note and the last nudge are NUDGE_MIN old
-    return dict(next_in=max(0, int(due - now)), note_since=int(now - note_at) if note_at else None, title=sec[0] if sec else "", status=status[1].strip("* ") if status else "", done=sum(c != " " for c in t), total=len(t),
+    d = dict(next_in=max(0, int(due - now)), note_since=int(now - note_at) if note_at else None, title=sec[0] if sec else "", status=status[1].strip("* ") if status else "", done=sum(c != " " for c in t), total=len(t),
                 what=p.get("what", ""), said=p.get("said", ""), since=int(now - p["at"]) if p.get("at") else None, tests=p.get("tests", ""),
-                tests_since=int(now - p["tests_at"]) if p.get("tests_at") else None)
+                tests_since=int(now - p["tests_at"]) if p.get("tests_at") else None,
+                said_since=int(now - p["said_at"]) if p.get("said_at") else None, repeat=p.get("repeat", 1))
+    d["line"] = live_text(d)[2]
+    return d
 
 
 def next_step(w):
@@ -953,12 +951,27 @@ def next_step(w):
         if b and (t := running(a, b)):
             open_ = ((f"{what} session is running (started {t}) and ends by itself; the buttons are for after it. ") if headless(a, b) else
                      f"{what} session is open (started {t}). If it has finished, close it (/exit); the buttons are for after that. ")
+            if _COMPACT:                    # the Now list: title and state, one sentence, the session as a note under it
+                return work_item(w, step[0] if step else "", open_.strip()), step[1].replace("btn primary", "btn") if step else ""
             open_ = (open_
-                     + (live(b, a) if a in ("build", "fix") and not _COMPACT else ""))
+                     + (live(b, a) if a in ("build", "fix") else ""))
             if not step:
                 return open_, ""
             return open_ + "The work " + step[0], step[1].replace("btn primary", "btn")
+    if _COMPACT and step:
+        return work_item(w, step[0], ""), step[1]
     return step
+
+
+def work_item(w, text, note):
+    """A piece of work in the Now list, laid out: its title with its state as a chip ("is being built: part 9 of 9 is
+    half done" -> chip "Being built", sentence "Part 9 of 9 is half done"), the sentence, and an open session as a note."""
+    state, _, rest = text.partition(": ") if ": " in text else ("", "", text)
+    cap = lambda s: s[:1].upper() + s[1:]
+    state = cap(re.sub(r"^is ", "", state))
+    return (f'<div class="w-head"><b class="w-title">{e(w["title"])}</b>{f"<span class=w-state>{state}</span>" if state else ""}</div>'
+            + (f'<p class="w-say">{cap(rest)}</p>' if rest else "")
+            + (f'<p class="w-note"><i class="w-dot"></i><span>{note}</span></p>' if note else ""))
 
 
 def audit_buttons(w):
@@ -1004,7 +1017,9 @@ def _step(w):
             return (f"is audited up to part {built}: comment on the audit which findings to fix, then Fix; Continue then builds part {k}.{prog}",
                     note + audit_link + btn("fix", "Fix", b, True) + " " + btn("build", f"{verb}: part {k} of {n}", b))
         if verb == "Resume":
-            return f"is being built: part {k} of {n} is half done; Resume finishes it in a fresh session.{prog}", note + cont
+            act, finishing = active_part(rd(w["build"]))
+            say = f"part {act} is being finished, then part {k} of {n}" if finishing else f"part {k} of {n} is half done"
+            return f"is being built: {say}; Resume carries on in a fresh session.{prog}", note + cont
         return f"is being built: part {k} of {n} next.{prog}", note + btn("audit", "Audit now", b) + " " + cont
     if plan["pending"]:
         return f"is built: audit it.{prog}", note + btn("audit", "Audit", b, True)
@@ -1041,7 +1056,7 @@ def todo(doc, ws, raw=False):
         out.append((f"{len(opened)} choice(s) wait for you: {ids(opened)}", board))
     for w in ws:
         if (nx := next_step(w)):
-            out.append((f"<b>{e(w['title'])}</b> {nx[0]}", nx[1]))
+            out.append((nx[0] if _COMPACT else f"<b>{e(w['title'])}</b> {nx[0]}", nx[1]))
     if not out and real and all(d for _, items in real for d, _ in items):
         out.append(("Every stage is done. Frame the next one: what it is for, its items, its first questions.",
                     btn("frame", "Frame a stage", "", True)))
@@ -1263,6 +1278,14 @@ def current_work(ws, name=None):
     return next((w for w in ws if w.get("build")), ws[0] if ws else None)
 
 
+def active_part(note: str) -> tuple[int | None, bool]:
+    """(the part a build session works on, whether it is an earlier part being finished). Next part names the part to
+    build, but a part before it left partly ticked (a statement added by your answers, say) is worked on first."""
+    nxt = next_part(note)
+    left = [k for k, its in sorted(note_items(note).items()) if nxt and k < nxt and any(i[0] for i in its) and not all(i[0] for i in its)]
+    return (left[0], True) if left else (nxt, False)
+
+
 def part_count(w) -> tuple[int, int]:
     """(parts built, parts in the brief) for a work."""
     if not (w and w.get("brief")):
@@ -1270,8 +1293,10 @@ def part_count(w) -> tuple[int, int]:
     n = max((k for k, _ in parts((ROOT / w["brief"]).read_text(encoding="utf-8"))), default=0)
     if not w.get("build"):
         return 0, n
-    nxt = next_part((ROOT / w["build"]).read_text(encoding="utf-8"))
-    return (n if nxt is None else min(n, nxt - 1)), n
+    note = (ROOT / w["build"]).read_text(encoding="utf-8")
+    nxt = next_part(note)
+    act, finishing = active_part(note)
+    return (n if nxt is None else min(n, (act if finishing else nxt) - 1)), n
 
 
 def wurl(w, frag=""):
@@ -1552,7 +1577,9 @@ def view_audits(name=None) -> str:
 def doing(w, a) -> str:
     """What a session is doing, in a few plain words."""
     built, n = part_count(w)
-    return {"build": f"Part {built + 1} of {n} being built" if n and built < n else "Being built",
+    act, finishing = active_part((ROOT / w["build"]).read_text(encoding="utf-8")) if w.get("build") else (None, False)
+    return {"build": (f"Part {act} being finished, then part {next_part((ROOT / w['build']).read_text(encoding='utf-8'))} of {n}" if finishing else
+                      f"Part {built + 1} of {n} being built" if n and built < n else "Being built"),
             "fix": "Audit findings being fixed", "audit": "Built parts being audited", "spec": "Spec being updated",
             "revise": "Your comments on the brief being answered", "revise-audit": "Your comments on the audit being answered", "revise-questions": "Your questions on the build being answered"}.get(a, a)
 
@@ -1576,17 +1603,17 @@ def band(doc, ws) -> str:
     items = todo_items(doc, ws)
     t, b = next(((t, b) for t, b in items if b), items[0] if items else ("Nothing waits on you.", ""))
     return (f'<section class="band next" aria-label="Next"><div class="b-top"><span class="b-kind">Next</span></div>'
-            f'<p class="b-text">{t}</p><div class="b-btns">{b}</div></section>')
+            f'<div class="b-text">{t}</div><div class="b-btns">{b}</div></section>')
 
 
 def note_items(note: str) -> dict:
     """{part: [[done, text, [[done, text], ...]], ...]} from the build note's '## Part k' sections; an indented checkbox
-    is a sub-step, an indented plain line continues the last item."""
+    is a sub-step, an indented plain line continues the last item. '[~]' (deferred, citing its deferred-work id) counts as done."""
     out = {}
     for m in re.finditer(r"^## Part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", note, re.M | re.S):
         its = []
         for ln in m[2].splitlines():
-            if (c := re.match(r"(\s*)- \[([ xX])\] (.*)", ln)):
+            if (c := re.match(r"(\s*)- \[([ xX~])\] (.*)", ln)):
                 if c[1] and its:
                     its[-1][2].append([c[2] != " ", c[3]])
                 else:
@@ -1625,6 +1652,7 @@ def stage_list(w, by_id) -> str:
     note = (ROOT / w["build"]).read_text(encoding="utf-8") if w.get("build") else ""
     its_by = note_items(note)
     nxt = next_part(note) if note else 1
+    act, finishing = active_part(note) if note else (nxt, False)
     due = set(audit_plan(btxt, None, None)["due"])
     pc = part_cards(btxt)
     ad = audit_data(w)
@@ -1639,8 +1667,13 @@ def stage_list(w, by_id) -> str:
             word, cls = f"built, {total} statements", "done"
         elif k in waits_:
             word, cls = f"waits on {', '.join(waits_[k])}", "wait"
-        elif k == nxt:
-            word, cls = ("being built" if building else "next") + (f", {ticked} of {total}" if total else ""), "now"
+        elif k == act:
+            word, cls = ("being finished" if finishing else "being built" if building else "next") + (f", {ticked} of {total}" if total else ""), "now"
+            word = word if building or not finishing else f"partly built, {ticked} of {total}"
+        elif k == nxt:                              # next, after the earlier part being finished
+            word, cls = "next", ""
+        elif ticked:                                # left open behind the current part (a statement still to tick)
+            word, cls = f"partly built, {ticked} of {total}", ""
         else:
             word, cls = "not started", ""
         bar = f'<span class="pl-bar"><i style="width:{100 * ticked / total if total else 0:.0f}%"></i></span>'
@@ -2309,7 +2342,7 @@ async function live() {
 
       el.querySelector(".l-bar i").style.width = (d.total ? 100 * d.done / d.total : 0) + "%";
       el.querySelector(".l-n").textContent = d.total ? d.title.split(":")[0] + ": " + d.done + "/" + d.total + " ticked" : d.title;
-      el.querySelector(".l-last").textContent = [d.since != null ? ago(d.since) : "", d.tests ? "tests: " + d.tests + (d.tests_since != null ? " (" + ago(d.tests_since) + ")" : "") : ""].filter(Boolean).join(" · ");
+      el.querySelector(".l-last").textContent = d.line;
       el.classList.toggle("active", d.since != null && d.since < 60);
       el.classList.toggle("idle", d.since != null && d.since > 300);
       el.dataset.due = Date.now() + d.next_in * 1000; tick();
@@ -2502,6 +2535,25 @@ PROMPTS = {"frame": "/workbench:frame {a}", "scope": "/workbench:scope {a}", "re
            "audit": "/workbench:audit {a}", "spec": "/workbench:spec {a}", "free": "{a}"}
 
 
+def tidy_state() -> list[str]:
+    """Drop what no session reads any more: launch scripts and hand-made prompt files a week old, pulse files of
+    work with no build note, and relaunch flags with no session running. Returns what it removed."""
+    gone, week = [], time.time() - 7 * 86400
+    pats = ("launch-*", "*-prompt-*", "*.disabled")
+    for f in {f for p in pats for f in STATE.glob(p) if f.is_file()}:
+        if f.stat().st_mtime < week:
+            f.unlink(missing_ok=True)
+            gone.append(f.name)
+    for f in (STATE / "pulse").glob("*.json"):
+        if not (STEPS["builds"] / (f.name.split(".md")[0] + ".md")).exists() and f.stat().st_mtime < week:
+            f.unlink(missing_ok=True)
+            gone.append(f"pulse/{f.name}")
+    for f in (STATE / "relaunch").glob("*"):
+        if not running("build", f"{rel(STEPS['briefs'])}/{f.name}"):
+            f.unlink(missing_ok=True)
+            gone.append(f"relaunch/{f.name}")
+    return gone
+
 def launch(action: str, arg: str) -> str:
     """Open a terminal running claude with this step's prompt. Without a known terminal, return the command to paste."""
     if action not in PROMPTS or not SAFE_ARG.fullmatch(arg):
@@ -2524,9 +2576,7 @@ def launch(action: str, arg: str) -> str:
     model_ = f"--model {m} " if (m := part_model if part_model in ("opus", "sonnet") else model(action)) else ""
     cmd = f"claude {model_}{shlex.quote(prompt)}" if prompt else "claude"
     STATE.mkdir(exist_ok=True)
-    for old in STATE.glob("launch-*"):              # a week old: no session, or relaunch loop, still reads it
-        if time.time() - old.stat().st_mtime > 7 * 86400:
-            old.unlink(missing_ok=True)
+    tidy_state()
     script = STATE / f"launch-{action}-{datetime.now():%Y%m%d-%H%M%S}.sh"   # one per launch: two quick clicks never share one
     # A session on a brief leaves a marker while claude runs, so the dashboard shows it instead of a Start button.
     mark = shlex.quote(str(STATE / "running" / f"{action}--{Path(arg).name}")) if action in ACTIONS else ""
@@ -2798,16 +2848,73 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.reply(msg.encode(), "text/plain; charset=utf-8")
 
 
+def cards_cli(ids: list[str], listing: bool) -> str:
+    """Cards without reading docs/decisions.yaml whole: one line each (--list), or the named cards' yaml as written,
+    each headed by its line range, so a session can read or edit just those lines."""
+    if not YAML.exists():
+        return "no docs/decisions.yaml"
+    lines = YAML.read_text(encoding="utf-8").split("\n")
+    starts = [(i, m[1], m[2]) for i, l in enumerate(lines) if (m := re.match(r"^(\s*)- id:\s*['\"]?([\w.-]+)", l))]
+    if listing or not ids:
+        doc = load()
+        return "\n".join(f'{c.get("id")} [{c.get("status", "open")}] {c.get("title", "")}' + (f' -> {c["choice"]}' if c.get("choice") else "")
+                         for c in doc["decisions"])
+    out = []
+    for want in ids:
+        hit = next(((i, ind) for i, ind, cid in starts if cid == want), None)
+        if not hit:
+            out.append(f"# {want}: no such card")
+            continue
+        i, ind = hit
+        j = i + 1
+        while j < len(lines) and not (lines[j].strip() and (len(lines[j]) - len(lines[j].lstrip()) < len(ind)
+                                                            or re.match(rf"^{ind}- ", lines[j]))):
+            j += 1
+        while j > i + 1 and not lines[j - 1].strip():
+            j -= 1
+        out.append(f"# {want}: docs/decisions.yaml lines {i + 1}-{j}\n" + "\n".join(lines[i:j]))
+    return "\n\n".join(out)
+
+
+def answers_cli(note: str) -> str:
+    """The Open items of a build note's ## Next with the user's latest answer to each (and an unreplied Ask), so a
+    session reads only what is live instead of the whole answers file."""
+    w = {"build": rel(ROOT / note) if (ROOT / note).exists() else note}
+    qs, th = open_questions(w), thread(w)
+    if not qs:
+        return "no open items in ## Next"
+    out = []
+    for k, q in enumerate(qs, 1):
+        es = th.get(q["q"], [])
+        a = answer_of(es)
+        out.append(f"{k}. {q['q']}\n   Answer: " + (a.replace("\n", "\n   ") if a else "(none yet: leave the item open)")
+                   + ("\n   (the user also asked a question that has no reply yet)" if asks_open(es) else ""))
+    return "\n\n".join(out)
+
+
 def main():
     global PORT, ENV
     ap = argparse.ArgumentParser(description="workbench dashboard; run from the project root")
-    ap.add_argument("command", nargs="?", choices=["serve", "check", "init"], default="serve")
+    ap.add_argument("command", nargs="?", choices=["serve", "check", "init", "card", "answers", "tidy"], default="serve")
+    ap.add_argument("args", nargs="*", help="card: card ids (none: all, one line each); answers: the build note's path")
+    ap.add_argument("--list", action="store_true", help="card: one line per card")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="set in every session a button opens")
     a = ap.parse_args()
     if a.command == "init":
         made = init()
         print("created: " + ", ".join(made) if made else "nothing to create")
+        return
+    if a.command == "tidy":
+        print("removed: " + ", ".join(g) if (g := tidy_state()) else "nothing to remove")
+        return
+    if a.command == "card":
+        print(cards_cli(a.args, a.list))
+        return
+    if a.command == "answers":
+        if len(a.args) != 1:
+            sys.exit("usage: workbench answers docs/builds/<file>.md")
+        print(answers_cli(a.args[0]))
         return
     if a.command == "check":
         bad = check()

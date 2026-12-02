@@ -1,0 +1,4 @@
+schema_version: "1.0"
+name: build-acts-on-saved-answer
+context:
+  scaffold_script: scaffold.sh

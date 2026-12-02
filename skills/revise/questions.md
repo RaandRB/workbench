@@ -17,7 +17,7 @@ Reply to every `## Ask` that has no `## Reply` for the same item after it. For e
 
     <the reply>
 
-- Answer from the code, the stored data, the note's records, the cards and the docs; read and run what you need, and
+- Answer from the code, the stored data, the note's records, the cards (`workbench card <ids>`) and the docs; read and run what you need, and
   give numbers with where they come from. Plain words, a few short paragraphs; `- ` lines are bullets.
 - If the user's question shows the item is badly put, say so in the reply and add the missing context to the item's
   indented detail lines in the build note. Do not change the item's first line: answers are keyed on it.

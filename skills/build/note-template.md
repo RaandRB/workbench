@@ -9,6 +9,7 @@ Sections in the order they happen (each part, then `## Fixes after part k` when 
 Status: not started | building | done | blocked: <why, and what unblocks it>
 
 - [ ] <statement, as in the brief> -> <what was built> -> `tests/<file>::<test>`
+- [~] <a statement the user deferred> -> deferred <deferred-work id> -> <why> (counts as closed)
 
 ### Record
 
@@ -36,8 +37,8 @@ Next part: 2 of <n>
 The handoff to the next session, rewritten (never appended to) at the end of each one; at most five lines, no recap of
 what is done (the ticks say that). The `Next part` line is left out once the last part is built.
 
-A session that stops before its part's end keeps `Next part` at the same part and writes `Resume` in place of `Start`;
-the session that finishes the part drops it.
+A session that stops before its part's end keeps `Status: building` and `Next part` at the same part, and writes
+`Resume` in place of `Start`; the session that finishes the part drops it.
 
 - Resume: <only when the part is unfinished: what is left of part k, the first step first, and any run in flight or stored>
 - Start: <the first file or function to write, from the design>

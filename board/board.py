@@ -1880,7 +1880,7 @@ def open_questions(w) -> list[dict]:
             qs[-1]["more"].append(l.strip())
     if qs:
         return qs
-    if not head or re.fullmatch(r"(nothing|none)\W*", head, re.I):
+    if not head or re.match(r"(nothing|none|no open)\b", head, re.I):
         return []
     parts = [q.strip(" ;.") for q in re.split(r"\(\d+\)\s*", head) if q.strip(" ;.")]
     return [{"q": q, "more": []} for q in (parts if re.search(r"\(\d+\)", head) else [head])]

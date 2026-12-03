@@ -1005,7 +1005,7 @@ def audit_buttons(w):
         return ""
     out = f'<a class="btn" href="{audits_url(w)}">Audit</a> <a class="btn" href="/doc/{a}#comment">Comment</a> '
     if w["audit_comments"] == "open":
-        out += btn("revise-audit", "Answer audit comments", w["brief"], True) + " "
+        out += btn("revise-audit", "Answer audit comments", w["brief"]) + " "
     elif w["audit_thread"]:
         out += f'<a class="btn" href="/doc/{w["audit_thread"]}">Replies</a> '
     return out
@@ -1038,7 +1038,7 @@ def _step(w):
             return (f"has built part {built}: the brief plans an audit here, before part {k}.{prog}",
                     note + btn("audit", f"Audit up to part {built}", b, True) + " " + cont)
         if plan["fix"]:
-            return (f"is audited up to part {built}: comment on the audit which findings to fix, then Fix; Continue then builds part {k}.{prog}",
+            return (f"is audited up to part {built}: comment on the audit which findings to fix, then press Fix: it records your picks and fixes them; Continue then builds part {k}.{prog}",
                     note + audit_link + btn("fix", "Fix", b, True) + " " + btn("build", f"{verb}: part {k} of {n}", b))
         if verb == "Resume":
             act, finishing = active_part(rd(w["build"]))
@@ -1049,7 +1049,7 @@ def _step(w):
         return f"is built: audit it.{prog}", note + btn("audit", "Audit", b, True)
     if not w["spec"]:
         if plan["fix"]:
-            return ("is audited: comment on the audit which findings to fix, then Fix; then update the spec.",
+            return ("is audited: comment on the audit which findings to fix, then press Fix: it records your picks and fixes them; then update the spec.",
                     audit_buttons(w) + btn("fix", "Fix", b, True) + " " + btn("spec", "Update spec", b))
         return "is audited and fixed: update the spec.", audit_buttons(w) + btn("spec", "Update spec", b, True)
     return None

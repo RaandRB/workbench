@@ -1344,6 +1344,7 @@ def rail(view, doc, ws) -> str:
     link = lambda v, href, label, extra="": (f'<a href="{href}" class="{"on" if v == view else ""}"' + (' aria-current="page"' if v == view else "")
                                              + f'><span class="r-l">{label}</span>{extra}</a>')
     nav = (link("now", "/", "Now", f'<i class="rdot {dot}" title="{"a session is running" if dot == "run" else "something waits on you" if dot else "idle"}"></i>')
+           + (link("map", "/map", "Map") if map_file() else "")
            + link("cards", "/cards", "Cards", f'<span class="r-n{" warn" if nopen else ""}">{nopen or len(cards)}</span>')
            + link("audits", "/audits", "Audits", f'<span class="r-n{" warn" if nfind else ""}" title="open findings">{nfind}</span>' if nfind else "")
            + link("library", "/library", "Library"))
@@ -2134,6 +2135,45 @@ def view_cards() -> str:
     return shell("cards", "Cards", body, board_js + (KATEX_JS if open_ else "") + CARDS_JS, doc, ws)
 
 
+# ---- Map: the project's own picture of how its code fits together (docs/map.html), a rail item so it is never buried
+
+def map_file() -> Path | None:
+    """The project's map page: board.map in decisions.yaml, else docs/map.html."""
+    try:
+        p = ROOT / (load()["board"].get("map") or "docs/map.html")
+    except Exception:
+        p = DOCS / "map.html"
+    return p if p.is_file() and p.is_relative_to(DOCS) else None
+
+
+def changed_since(t: float) -> list[str]:
+    """Code files (tracked or new) changed after time t: what a map written then may not show. Docs, reports and data are
+    not code."""
+    try:
+        fs = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True, timeout=10).stdout.split()
+    except Exception:
+        return []
+    skip = ("docs/", "reports/", "data/", ".workbench/")
+    return [f for f in fs if not f.startswith(skip) and (p := ROOT / f).is_file() and p.stat().st_mtime > t]
+
+
+def view_map() -> str:
+    doc = load()
+    ws = work()
+    p = map_file()
+    if not p:
+        body = ('<header class="vhead"><h1>Map</h1></header><p class="hint">No map yet. Ask Claude to write <code>docs/map.html</code>: '
+                'the stages, the pipelines from data to page, where each piece lives, and where the code and the record differ.</p>')
+        return shell("map", "Map", body, "", doc, ws)
+    ch = changed_since(p.stat().st_mtime)
+    fresh = (f'<span class="map-stale" title="{e(", ".join(ch[:40]))}">{len(ch)} code file{"s" if len(ch) != 1 else ""} changed since; '
+             f'ask Claude to refresh it</span>' if ch else '<span class="map-fresh">no code changed since</span>')
+    body = (f'<header class="vhead"><h1>Map</h1><span class="hint">How the project fits together. Written {ago(p.stat().st_mtime)}; {fresh}.</span>'
+            f'<a class="btn" href="/doc/{rel(p)}" target="_blank" rel="noopener">Open on its own</a></header>'
+            f'<iframe class="mapframe" src="/doc/{rel(p)}" title="Project map"></iframe>')
+    return shell("map", "Map", body, "", doc, ws)
+
+
 # ---- Library
 
 def doc_title(p: Path) -> str:
@@ -2816,6 +2856,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 return self.reply(view_cards().encode(), head=head)
             if path == "/library":
                 return self.reply(view_library().encode(), head=head)
+            if path == "/map":
+                return self.reply(view_map().encode(), head=head)
             if path == "/audits":
                 return self.reply(view_audits(qs.get("w", [None])[0]).encode(), head=head)
             if path == "/pulse" and is_brief(q := urllib.parse.parse_qs(self.path.partition("?")[2]).get("b", [""])[0]):

@@ -933,3 +933,8 @@ p.q-reply{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 12p
 .w-note{display:flex;gap:8px;align-items:baseline;margin:6px 0 0;font-size:.85rem;color:var(--ink2)}
 .w-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--accent);transform:translateY(-1px)}
 .waits .w-btns{margin-top:2px}
+
+/* Map view: the project's map page, full height under the header */
+.v-map .vhead .btn{margin-left:auto}
+.mapframe{display:block;width:100%;height:calc(100vh - 150px);border:1px solid var(--rule);border-radius:10px;background:var(--surface)}
+.map-stale{color:var(--warn,#8a5a00);font-weight:600}

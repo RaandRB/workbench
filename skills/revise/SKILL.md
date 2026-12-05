@@ -1,10 +1,12 @@
 ---
 name: revise
-description: "Answer the user's comments on a brief: reply in the thread and make the changes they ask for in the brief."
-argument-hint: "[audit|questions] brief path in docs/briefs/"
+description: "Answer the user's comments on a brief, picks and questions on an audit, or questions in a build note's Open list."
+argument-hint: "[audit|questions] brief path in <root>/briefs/"
 disable-model-invocation: true
 model: sonnet
 ---
+
+First run `workbench root` and use its output wherever `<root>` appears below (`workbench` in a new project, `docs` in an older one); do not assume the name. When you call an agent, tell it the root.
 
 Answer the user's comments on a brief. They are in .workbench/comments/<brief file name> (the dashboard renders it at `/doc/.workbench/comments/<file>`). No brief path given, or no comments file: ask which brief; do not guess.
 

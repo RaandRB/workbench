@@ -1,12 +1,16 @@
-# Decision cards. The dashboard's Decisions tab renders this file; `workbench check` keeps docs in step with it.
+# Decision cards. The dashboard's Decisions tab renders this file; `workbench check` keeps README, SPEC and the charter in step with it.
 # A card goes draft (a question) -> open (options, recommendation, challenge) -> decided (the user's choice).
 # Card id = group prefix + number (A1). SPEC sections use a section sign (§3) so a bare letter+number is always a card.
 board:
+  root: workbench         # the workbench folder: this file, charter, designs, briefs, builds, audits, reviews, notes
   title: Decisions
   lede: ""
   later: Later            # README heading of the deferred-work list
-  # css: docs/board.css                # optional: styles for inline SVG figures (figs: [path.svg], fig_caps: [...])
+  # map: docs/map.html                 # optional: the project's map page, shown in the Map view (a project document)
+  # reports: reports                   # optional: the folder of pages the project produces, served at /<page>.html
+  # css: workbench/board.css           # optional: styles for inline SVG figures (figs: [path.svg], fig_caps: [...])
   # numbers: data/board_numbers.json   # optional: card text may use {{a.b:.1f}}, filled from this JSON file
+  # checks: [./scripts/check_map.sh]   # optional: the project's own rules; `workbench check` runs each from the project root and fails on a non-zero exit
 groups:
   - id: arch
     prefix: A
@@ -28,8 +32,8 @@ decisions: []
 #    stakes: judgment | default
 #    context: ["Evidence, one point per line."]
 #    challenge: ["The challenger's points."]
-#    links: [["Long note", "/doc/docs/notes/2026-01-01-topic.md"]]
-#    figs: [docs/notes/fig.png]
+#    links: [["Long note", "/doc/workbench/notes/2026-01-01-topic.md"]]
+#    figs: [workbench/notes/fig.png]
 #    choice: "a, Short label (2026-01-01)"   # decided cards
 #    supersedes: ["exact phrase the choice makes wrong"]
 #    touches: ["§3"]          # SPEC sections that must cite the card

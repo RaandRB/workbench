@@ -6,4 +6,4 @@ timeout_seconds: 900
 allowed_tools: [Read, Glob, Grep, Write, Edit, Bash, Skill]
 ---
 
-/workbench:brief docs/designs/2026-01-01-demo.md
+/workbench:brief workbench/designs/2026-01-01-demo.md

@@ -9,16 +9,23 @@ Run from a project root:   workbench [--port 8765] [--env KEY=VALUE ...]
 Check the decision docs:   workbench check
 Scaffold a project:        workbench init      (creates only what is missing)
 
+Move an old project:       workbench migrate [--dry-run]   (docs/ -> workbench/)
+
 Reads the repo on every request and writes only to .workbench/ (board inbox, comments on briefs, launch scripts) and
 to a brief when you press Approve. Conventions (all paths relative to the project root):
 
-    docs/decisions.yaml                 the decision cards (board, groups, decisions)
-    docs/designs|briefs|builds|audits/  one file name per piece of work across all four
-    docs/notes/                         longer explanations, rendered at /doc/<path>
-    docs/charter.md                     purpose, users, non-goals (written by /workbench:frame)
+  The workbench's own files, all under one root folder (board.root in the decisions file, default "workbench";
+  a project made before the root existed keeps working with docs/decisions.yaml and root "docs"):
+    <root>/decisions.yaml                 the decision cards (board, groups, decisions)
+    <root>/designs|briefs|builds|audits/  one file name per piece of work across all four
+    <root>/reviews/                       reviews of designs
+    <root>/notes/                         explainers (markdown or self-contained HTML), rendered at /doc/<path>
+    <root>/charter.md                     purpose, users, non-goals (written by /workbench:frame)
+  The project's own files, outside the root:
     README.md                           ### sections with - [ ] items are progress; the "## <later>" list is deferred work
     SPEC.md                             what is built; cites decided cards
-    reports/*.html                      optional generated pages, served as they are
+    reports/*.html                      pages the project's code produces (board.reports), served as they are
+    docs/map.html                       the project's map (board.map), shown under Documents
 """
 from __future__ import annotations
 
@@ -37,30 +44,39 @@ import time
 import urllib.parse
 from datetime import datetime
 from pathlib import Path
+import api                                      # JSON for the front end, beside this file
 from build_pulse import NUDGE_MIN                  # the hook beside this file; one number for hook and countdown
 
 import yaml
 
 HERE = Path(__file__).resolve().parent
-ROOT = Path.cwd()
-DOCS = ROOT / "docs"
-YAML = DOCS / "decisions.yaml"
-STEPS = {k: DOCS / k for k in ("designs", "briefs", "builds", "audits")}
+def find_root() -> Path:
+    """The project root: the nearest directory, from here upward, holding a decisions file or .git (else here)."""
+    here = Path.cwd()
+    for d in (here, *here.parents):
+        if (d / ".git").exists() or any((d / n / "decisions.yaml").is_file() for n in ("workbench", "docs")) \
+                or any(p.is_file() for p in d.glob("*/decisions.yaml")):
+            return d
+    return here
+
+
+ROOT = find_root()
+DEFAULT_ROOT, LEGACY_ROOT = "workbench", "docs"
+WB_ITEMS = ("decisions.yaml", "charter.md", "designs", "briefs", "builds", "audits", "reviews", "notes")  # what lives under the root
 STATE = ROOT / ".workbench"
 INBOX = STATE / "inbox.md"
 COMMENTS = STATE / "comments"                          # one thread per brief: your comments, the revise session's replies
 ID = re.compile(r"(?<![§\w.])([A-Z]\d{1,2})\b")
 SAFE_ARG = re.compile(r"[\w .,:/'?()+=-]{0,400}")
-e = html.escape
 PORT, ENV = 8765, {}
 
 # ---------------------------------------------------------------- reading the repo
 
 def load() -> dict:
     doc = yaml.load(YAML.read_text(encoding="utf-8"), Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader)) if YAML.exists() else None
-    doc = doc or {}
+    doc = doc if isinstance(doc, dict) else {}
     for k, v in (("board", {}), ("groups", []), ("decisions", [])):
-        doc.setdefault(k, v)
+        doc[k] = doc.get(k) or v                        # an empty key (None) counts as missing
     nums = doc["board"].get("numbers")                  # a JSON file of the project's computed numbers; {{a.b:fmt}} in card text reads it
     try:
         S = json.loads((ROOT / nums).read_text(encoding="utf-8")) if nums else None
@@ -95,18 +111,58 @@ def rel(p: Path) -> str:
     return p.relative_to(ROOT).as_posix()
 
 
+BOARD_KEY = re.compile(r"^board:[^\n]*\n((?:[ \t]+[^\n]*\n|[ \t]*\n)*)", re.M)
+
+
+def board_key(y: Path, key: str) -> str | None:
+    """One scalar under board: in a decisions file, read without parsing the whole (large) file."""
+    try:
+        m = BOARD_KEY.search(y.read_text(encoding="utf-8"))
+    except OSError:
+        return None
+    k = m and re.search(rf"^[ \t]+{key}:[ \t]*['\"]?([^'\"#\n]*?)['\"]?[ \t]*(?:#.*)?$", m[1], re.M)
+    return k[1].strip() or None if k else None
+
+
+def find_yaml() -> Path | None:
+    """The decisions file: workbench/decisions.yaml, else docs/decisions.yaml (the old layout), else a top-level
+    <dir>/decisions.yaml whose board.root names that dir (a project that chose its own root)."""
+    for c in (ROOT / DEFAULT_ROOT / "decisions.yaml", ROOT / LEGACY_ROOT / "decisions.yaml"):
+        if c.is_file():
+            return c
+    for c in sorted(ROOT.glob("*/decisions.yaml")):
+        if not c.parent.name.startswith(".") and board_key(c, "root") == c.parent.name:
+            return c
+    return None
+
+
+def locate() -> None:
+    """Set the workbench root and the paths under it. Run at start and on every request, so a migrate is seen live.
+    The root is board.root in the decisions file, else the folder that holds it; with no decisions file, "workbench"."""
+    global WB, YAML, STEPS
+    y = find_yaml()
+    WB = ROOT / ((board_key(y, "root") if y else None) or (y.parent.relative_to(ROOT).as_posix() if y else DEFAULT_ROOT))
+    YAML = y or WB / "decisions.yaml"
+    STEPS = {k: WB / k for k in ("designs", "briefs", "builds", "audits")}
+
+
+def wbrel() -> str:
+    """The root as written in paths and messages: "workbench" (or "docs" in an old project)."""
+    return rel(WB)
+
+
+def reports_dir() -> Path:
+    """Where the project's own generated pages live: board.reports, default reports/."""
+    return ROOT / ((board_key(YAML, "reports") if YAML.exists() else None) or "reports")
+
+
+locate()
+
+
 def ago(t: float) -> str:
     s = datetime.now().timestamp() - t
     return ("just now" if s < 90 else f"{s / 60:.0f} min ago" if s < 5400 else
             f"{s / 3600:.0f} h ago" if s < 129600 else f"{s / 86400:.0f} days ago")
-
-
-def fig(p: str) -> str:
-    """A card figure: an .svg is inlined (it takes the page's colours), anything else is an image."""
-    f = ROOT / p
-    if p.endswith(".svg") and f.is_file():
-        return f.read_text(encoding="utf-8")
-    return f'<img src="/raw/{e(p)}" alt="">'
 
 
 def texty(t) -> str:
@@ -175,10 +231,6 @@ def git():
                 last=run("log", "-1", "--format=%h %s (%cr)"))
 
 
-def state_key() -> str:
-    paths = [ROOT / "README.md", ROOT / "SPEC.md", YAML, INBOX, ROOT / ".git" / "HEAD", HERE / "style.css", HERE / "decisions.js", STATE / "running", *(STATE / "running").glob("*"),
-             *(p for d in (*STEPS.values(), COMMENTS) for p in d.glob("*.md")), *(ROOT / "reports").glob("*.html")]
-    return str(hash(tuple((str(p), p.stat().st_mtime) for p in paths if p.exists())))
 
 # ---------------------------------------------------------------- the build workflow
 # Formats the /brief, /build and /audit skills write:
@@ -357,17 +409,7 @@ def audit_plan(brief: str, note: str | None, audit: str | None) -> dict:
                 fix=bool(done) and last == built and last not in fixed)       # audited, and the fix session has not run
 
 
-# ---------------------------------------------------------------- the dashboard
-
-def btn(action, label, arg="", primary=False):
-    return (f'<button type="button" class="btn{" primary" if primary else ""}" data-launch="{action}" data-arg="{e(arg)}" '
-            f'title="Opens a terminal with Claude doing this">{label}</button>')
-
-
-def cid(d, by_id):
-    t = e(plain(by_id[d]["title"])) if d in by_id else ""
-    return f'<a class="cid" href="/cards?c={d}" data-card="{d}" title="{t}">{d}</a>'
-
+# ---------------------------------------------------------------- reading the repo for the dashboard
 
 # ---------------------------------------------------------------- card trails: where a card lives once decided
 
@@ -414,7 +456,7 @@ def code_cites(ids: set[str]) -> dict[str, dict[str, list[str]]]:
 
 
 def audit_findings(ids: set[str], cites: dict) -> list[dict]:
-    """Every finding in docs/audits/*.md: its audit, severity, label, summary, and the cards it names or whose code it points at."""
+    """Every finding in <root>/audits/*.md: its audit, severity, label, summary, and the cards it names or whose code it points at."""
     by_file: dict[str, set[str]] = {}
     for c, fs in cites.items():
         for f in fs:
@@ -543,31 +585,6 @@ def part_state(w, k: int) -> str:
     return s + (", audited" if s == "done" and any(a >= k for a in audited) else "")
 
 
-def find_mark(hits, cls="") -> str:
-    """A card's audit signal: a filled dot while a finding on it is open (waits for your pick or a fix; red when one is
-    high), a ring once every finding on it is closed (fixed, deferred or not picked); nothing without findings."""
-    if not hits:
-        return ""
-    op = [a for a in hits if a.get("o") in OPEN]
-    if op:
-        sev = "high" if any(a["sev"] == "high" for a in op) else "med"
-        return f'<i class="fm {cls} {sev}" title="{len(op)} open audit finding(s): {e(", ".join(a["label"] for a in op))}"></i>'
-    return f'<i class="fm {cls} closed" title="{len(hits)} audit finding(s), all closed: fixed, deferred or not picked"></i>'
-
-
-def chip(i, by_id, trails, latest=None, short=False):
-    """A card on a part row: its id and short title (the id alone when an earlier part already showed it); a dot
-    counting the latest audit's findings on it, red when one is high."""
-    t = by_id.get(i)
-    if not t:
-        return ""
-    mark = find_mark(trails.get(i, {}).get("audit", []), "cfind")
-    title = e(plain(t["title"]))
-    body = "" if short else f'<span class="ct">{title}</span>'
-    return (f'<a class="cid cchip {t.get("status", "open")}{" again" if short else ""}" href="/cards?c={i}" data-card="{i}" title="{i}: {title}">'
-            f'<b>{i}</b>{body}{mark}</a>')
-
-
 # ---------------------------------------------------------------- the audit and its fixes
 
 SEV = {"high": "H", "medium": "M", "low": "L", "info": "I"}
@@ -640,168 +657,18 @@ def split_fix(text: str) -> tuple[str, str]:
     return "; ".join(segs), test
 
 
-def md_inline(s: str) -> str:
-    s = e(s)
-    s = re.sub(r"\x60([^\x60]+)\x60", r"<code>\1</code>", s)
-    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-
-
-def mini_md(text: str) -> str:
-    """Enough markdown for an audit finding: nested '- ' lists, **bold**, `code`, paragraphs."""
-    def inline(s):
-        s = e(s)
-        s = re.sub(r"\x60([^\x60]+)\x60", r"<code>\1</code>", s)
-        return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", s)
-    out, depth = [], []
-    for ln in text.splitlines():
-        if not ln.strip():
-            continue
-        m = re.match(r"(\s*)[-*] (.*)", ln)
-        if m:
-            ind = len(m[1])
-            while depth and ind < depth[-1]:
-                out.append("</li></ul>"); depth.pop()
-            if not depth or ind > depth[-1]:
-                out.append("<ul><li>"); depth.append(ind)
-            else:
-                out.append("</li><li>")
-            out.append(inline(m[2]))
-        elif depth:
-            out.append(" " + inline(ln.strip()))
-        else:
-            out.append(f"<p>{inline(ln.strip())}</p>")
-    out += ["</li></ul>"] * len(depth)
-    return "".join(out)
-
-
-def finding_gist(f) -> tuple[str, str]:
-    """(where, gist): the file the headline points at, and 1-3 lines in plain words: the headline's claim plus the first
-    sentence of what the auditor found."""
-    head = f["summary"]
-    where = ""
-    loc = r"(?:[\w./-]+\.\w{1,4}(?::[\d\-–,]+)?|Build note(?: lines?)?(?: [\d\-–]+)?|Brief)(?:\s*\([^)]*\))?"
-    if (m := re.match(rf"^({loc}(?:\s*(?:and|,)\s*{loc})*):\s*(.*)$", head)):
-        where, head = m[1], m[2]
-    if not head.strip():                     # the headline is only a place: the claim is in the body
-        head = ""
-    head = head[:1].upper() + head[1:]
-    lines_ = [ln for ln in f.get("body", "").splitlines() if ln.strip()]
-    label = r"\s*[-*]\s*\*\*(\w+)"                                  # auditor.md bullets: Where, Problem, Verified, Fix, Cards
-    pick = next((ln for ln in lines_ if re.match(r"\s*[-*]\s*\*\*(What|Problem)\b", ln)),
-                next((ln for ln in lines_ if not re.match(label + r"[^*]*\*\*", ln)), ""))
-    first = re.sub(r"^\s*[-*]\s*(\*\*[^*]+\*\*:?\s*)?", "", pick)
-    first = re.sub(r"[\x60*]", "", first)
-    sent = re.split(r"(?<=[.;])\s+(?=[A-Z])", first)[0].strip()
-    tail = sent[0].upper() + sent[1:] if sent and len(sent) > 12 else ""
-    gist = (head.rstrip(".") + ". " + tail).strip() if head else tail or where
-    return where, gist
-
-
-SMALL_ACROSS = "<small>shapes every step below</small>"
-
-
-def side_map(doc, by_id, ws) -> str:
-    """The card families as a pipeline read top to bottom, beside the build: what each letter stands for, what it hands
-    on (a group's 'makes'), its cards as ids (title on hover, trail on click), a dot for the latest audit's findings and
-    a ring on the cards of the part being built. 'across: true' groups shape every step; 'into: <id>' joins a step."""
-    groups = doc.get("groups") or []
-    if not groups:
-        return ""
-    T = trails_cached(doc)
-    latest, now = None, set()
-    impl, unbuilt, unaudited = set(), set(), set()     # implemented: every part listing the card is built; audited: and audited
-    for w in ws:
-        aud = []
-        if w.get("audit"):
-            aud = sorted(map(int, re.findall(r"^## Audit after part (\d+)", (ROOT / w["audit"]).read_text(encoding="utf-8"), re.M)))
-            if aud:
-                latest = (w["audit"], aud[-1])
-        if w.get("brief") and w.get("build"):
-            k = next_part((ROOT / w["build"]).read_text(encoding="utf-8"))
-            pcs = part_cards((ROOT / w["brief"]).read_text(encoding="utf-8"))
-            now |= set(pcs.get(k or 0, []))
-            built = part_count(w)[0]
-            upto = aud[-1] if aud else 0
-            for p, ids in pcs.items():
-                (impl if p <= built else unbuilt).update(ids)
-                if p > min(built, upto):
-                    unaudited.update(ids)
-            brief_txt = (ROOT / w["brief"]).read_text(encoding="utf-8")
-            n = part_count(w)[1]
-            head = re.split(r"^## Part \d", brief_txt, maxsplit=1, flags=re.M)[0]
-            whole = set(card_ids(c[1])) if (c := re.search(r"\bCards:\s*([^\n]+(?:\n(?!\s*\n)[^\n]+)*)", head)) else set()
-            whole -= {i for ids in pcs.values() for i in ids}
-            # cards the brief takes as a whole and no part lists (an architecture card): built with the last part
-            (impl if built >= n else unbuilt).update(whole)
-            if built < n or upto < n:
-                unaudited.update(whole)
-            # cards a fix section carried (decided during the fixes, so no part lists them): built once that section is done
-            note_txt = (ROOT / w["build"]).read_text(encoding="utf-8")
-            for f in re.finditer(r"^## Fixes after part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", note_txt, re.M | re.S):
-                if re.search(r"^Status:\s*\**done", f[2], re.M):
-                    ids = {i for i in card_ids(f[2]) if i in by_id} - {i for ids in pcs.values() for i in ids}
-                    impl.update(ids)
-                    if upto <= int(f[1]):
-                        unaudited.update(ids)
-    impl -= unbuilt
-    audited = impl - unaudited
-    def tok(d):
-        i = d["id"]
-        hits = T.get(i, {}).get("audit", [])
-        op = sum(a.get("o") in OPEN for a in hits)
-        note = f" ({op} open audit finding(s))" if op else f" ({len(hits)} audit finding(s), all closed)" if hits else ""
-        st = " audited" if i in audited else " impl" if i in impl else ""
-        return (f'<a class="cid tok {d.get("status", "open")}{st}{" now" if i in now else ""}" href="/cards?c={i}" data-card="{i}" '
-                f'title="{i}: {e(plain(d["title"]))}{note}">{i}{find_mark(hits)}</a>')
-    def row(g, cls=""):
-        ds = [d for d in doc["decisions"] if d.get("group") == g["id"]]
-        return (f'<div class="sm-row {cls}" data-fam="{e(g.get("prefix", ""))}"><span class="sm-l">{e(g.get("prefix", ""))}</span>'
-                f'<div class="sm-body"><b>{e(g["title"])}</b>{SMALL_ACROSS if cls == "across" else ""}<div class="sm-toks">{"".join(tok(d) for d in ds)}</div></div></div>')
-    across = [g for g in groups if g.get("across")]
-    joins = {g["into"]: g for g in groups if g.get("into")}
-    flow = [g for g in groups if not g.get("across") and not g.get("into")]
-    out = [row(g, "across") for g in across]
-    out.append('<div class="sm-spine">')
-    for i, g in enumerate(flow):
-        if (j := joins.get(g["id"])):
-            out.append(row(j, "join") + f'<div class="sm-edge join"><span>{e(j.get("makes", ""))}</span></div>')
-        out.append(row(g))
-        if i < len(flow) - 1:
-            out.append(f'<div class="sm-edge"><span>{e(g.get("makes", ""))}</span></div>')
-        elif g.get("makes"):
-            out.append(f'<div class="sm-out">{e(g["makes"])}</div>')
-    out.append("</div>")
-    legend = ('<p class="sm-key"><span><a class="tok impl demo">C3</a> built, not yet audited</span>'
-              '<span><a class="tok audited demo">C2</a> built and audited</span>'
-              '<span><a class="tok now demo">R4</a> in the part being built</span>'
-              '<span><a class="tok demo">P2<i class="fm med"></i></a> an audit finding is open</span>'
-              '<span><a class="tok demo">P4<i class="fm closed"></i></a> its findings are closed</span></p>')
-    return (f'<aside class="sidemap" aria-label="Card map"><h3>Card map</h3><p class="sm-lede">Each letter is a family of decisions, '
-            f'in the order data flows through the model. Hover a family to find its cards in the build; click a card for what became of it.</p>'
-            f'{"".join(out)}{legend}</aside>')
-
-
-MAP_JS = r"""<script>
-(() => {
-  const fam = id => (id || "").replace(/\d+$/, "");
-  const lit = (f, on) => {
-    document.querySelectorAll(".sm-row[data-fam]").forEach(r => r.classList.toggle("hl", on && r.dataset.fam === f));
-    document.querySelectorAll(".plist [data-card], .findings [data-card]").forEach(a => a.classList.toggle("hl", on && fam(a.dataset.card) === f));
-    document.body.classList.toggle("fam-hl", on);
-  };
-  document.querySelectorAll(".sm-row[data-fam]").forEach(r => {
-    r.addEventListener("mouseenter", () => lit(r.dataset.fam, true)); r.addEventListener("mouseleave", () => lit(r.dataset.fam, false));
-  });
-  document.querySelectorAll(".plist [data-card], .findings [data-card]").forEach(a => {
-    a.addEventListener("mouseenter", () => document.querySelectorAll(".sm-row[data-fam]").forEach(r => r.classList.toggle("hl", r.dataset.fam === fam(a.dataset.card))));
-    a.addEventListener("mouseleave", () => document.querySelectorAll(".sm-row.hl").forEach(r => r.classList.remove("hl")));
-  });
-})();
-</script>"""
-
-
 def running(action, brief):
-    """The start time (HH:MM) of a session on this brief that is still running, from the marker its launch script writes."""
+    """The start time (HH:MM) of a session on this brief that is working, or waiting on the user's answer to a question
+    it just asked is NOT working: its Stop hook (build_pulse.py --idle) leaves an idle file, and the user's next prompt
+    (--busy) or its next tool call removes it. An open terminal whose session finished its turn is therefore not running."""
+    started = alive(action, brief)
+    if started and (STATE / "idle" / f"{action}--{Path(brief).name}").exists():
+        return None
+    return started
+
+
+def alive(action, brief):
+    """The start time (HH:MM) of a session whose terminal is still open (the launch script's marker names a live process)."""
     f = STATE / "running" / f"{action}--{Path(brief).name}"
     try:
         pid, started = f.read_text().split()[:2]
@@ -817,77 +684,6 @@ def running(action, brief):
     return started
 
 
-def build_progress(brief, note, audit=None, after=None, ids_only=False):
-    """The build's progress per part of the brief: one row per part (its title, the README items it delivers, how many
-    of its statements the build note's `## Part k` section has ticked, its audit) and the current part's checklist.
-    Empty when the brief is not cut into parts."""
-    parts = [(int(k), t) for k, t in re.findall(r"^## Part (\d+):\s*(.+)$", (ROOT / brief).read_text(encoding="utf-8"), re.M)] if brief else []
-    if not parts:
-        return ""
-    txt = (ROOT / note).read_text(encoding="utf-8") if note else ""
-    secs = {int(m[1]): m[2] for m in re.finditer(r"^## Part (\d+)[^\n]*\n(.*?)(?=^## |\Z)", txt, re.M | re.S)}
-    ni = note_items(txt)
-    rows = {k: ni.get(k, []) for k, _ in parts}
-    btxt = (ROOT / brief).read_text(encoding="utf-8")
-    waits = waiting(btxt, {c["id"]: c.get("status", "open") for c in load()["decisions"]})
-    audits = set(audit_plan(btxt, None, None)["due"])
-    audited = set(map(int, re.findall(r"^## Audit after part (\d+)", (ROOT / audit).read_text(encoding="utf-8"), re.M))) if audit else set()
-    dlv = delivers(btxt)
-    doc_ = load()
-    by_id_, trails_ = {c["id"]: c for c in doc_["decisions"]}, trails_cached(doc_)
-    pc = part_cards(btxt)
-    latest = (rel(ROOT / audit), max(audited)) if audited else None
-    full = lambda k: bool(rows[k]) and all(it[0] for it in rows[k])
-    cur = (active_part(txt)[0] if txt else None) or next((k for k, _ in parts if not full(k)), None)
-    cells, n_done, seen = [], 0, set()
-    for k, title in parts:
-        its = rows[k]
-        done = sum(it[0] for it in its)
-        n_done += full(k)
-        frac = done / len(its) if its else 0
-        status_ = re.search(r"^Status:\s*(.+)$", secs.get(k, ""), re.M)
-        state = ("done" if full(k) else "waits" if k in waits else
-                 "blocked" if status_ and "blocked" in status_[1].lower() else "now" if k == cur else "")
-        tip = (f"Part {k}: {title}" + (f", {done} of {len(its)} statements" if its else ", not started")
-               + (f"; waits on {', '.join(waits[k])}" if k in waits else "") + ("; audit after it" if k in audits else ""))
-        pill = f'<span class="part {state}{" audit" if k in audits else ""}" title="{e(tip)}"><i style="width:{100 * frac:.0f}%"></i><span>{k}</span></span>'
-        where = ("done" if full(k) else f"waits on {', '.join(waits[k])}" if k in waits else
-                 "blocked" if state == "blocked" else "building" if k == cur else "not started")
-        if its and not full(k):
-            where += f", {done} of {len(its)}"
-        elif its:
-            where += f", {len(its)} statements"
-        if k in audits:
-            where += " &middot; audited" if k in audited else " &middot; audit after"
-        sub = f'<span class="pdel">{e("; ".join(dlv[k]))}</span>' if k in dlv else ""
-        chips = "".join(chip(i, by_id_, trails_, latest, short=ids_only or i in seen).replace(" again" if ids_only else "\0", "") for i in pc.get(k, []))
-        seen.update(pc.get(k, []))
-        cells.append(f'<li class="{state}" id="part-{k}">{pill}<span class="ptitle">{e(title)}{sub}</span><span class="pcards">{chips}</span><span class="pstate">{where}</span></li>' + (f'<li class="aud-row">{after[k]}</li>' if after and k in after else ""))
-    head = f'<ol class="plist">{"".join(cells)}</ol>'
-    if cur is None:
-        return head + f'<div class="pmeta">All {len(parts)} parts built.</div>'
-    title = dict(parts)[cur]
-    its = rows[cur]
-    untick = lambda t: re.sub("\x60([^\x60]+)\x60", r"\1", t)
-    def li(d, t, subs):
-        if not subs:
-            return f'<li class="{"done" if d else ""}">{e(untick(t))}</li>'
-        inner = "".join(f'<li class="{"done" if sd else ""}">{e(untick(st))}</li>' for sd, st in subs)
-        return (f'<li class="group {"done" if d else ""}"><b>{e(untick(t).rstrip(":"))}</b> '
-                f'<span class="subcount">{sum(sd for sd, _ in subs)} of {len(subs)} steps</span><ul class="items sub">{inner}</ul></li>')
-    lis = "".join(li(*it) for it in its)
-    count = f"{sum(it[0] for it in its)} of {len(its)} statements"
-    if not its:                                     # not started: show what the brief asks of this part
-        planned = brief_statements((ROOT / brief).read_text(encoding="utf-8"), int(cur))
-        lis = "".join(f'<li class="planned">{e(untick(t))}</li>' for t in planned)
-        count = (f"not started: the {len(planned)} statements the brief sets for it" if planned
-                 else "not started, and the brief lists no statements for it")
-    if cur in waits:
-        count += f" &middot; waits on {', '.join(waits[cur])}: decide on the board first"
-    return (head + f'<details class="pnow"><summary>Part {cur}: {e(title)} &middot; {count} &middot; '
-            f'{n_done} of {len(parts)} parts done</summary><ul class="items">{lis}</ul></details>')
-
-
 def live_text(d: dict) -> tuple[str, str, str]:
     """(what it is doing, ticks, when) for the strip, from pulse_data."""
     what = d["said"] or (d["what"].split(": ", 1)[-1][:70] if d["what"] else "waiting for its first step")
@@ -897,18 +693,6 @@ def live_text(d: dict) -> tuple[str, str, str]:
             else f'last step {ago_(d["since"])}' if d["since"] is not None else "")
     said = f'said {ago_(d["said_since"])}' if d["said"] and d["said_since"] is not None and d["said_since"] >= 120 else ""
     return what, ticks, " · ".join(x for x in (said, step, f'tests: {d["tests"]} ({ago_(d["tests_since"])})' if d["tests"] else "") if x)
-
-
-def live(brief, action):
-    """A running build or fix session: a strip the page keeps current by polling /pulse, without a reload."""
-    d = pulse_data(brief, action)
-    what, ticks, last = live_text(d)
-    pct = 100 * d["done"] // d["total"] if d["total"] else 0
-    parts_ = action in ("build", "fix") and not marker_label(action, brief)
-    return (f'<div class="live{"" if parts_ else " noparts"}{" nonote" if action not in ("build", "fix") else ""}" data-brief="{e(brief)}" data-action="{action}">'
-            f'<span class="dot"></span><b class="l-what">{e(d["said"] or what)}</b>'
-            f'<span class="l-bar"><i style="width:{pct}%"></i></span><span class="l-n">{e(ticks)}</span><span class="l-last">{e(last)}</span>'
-            f'<span class="l-next" title="The hook asks the build session to update the ticks and Status line of its note at this interval, when its next step runs"></span></div>')
 
 
 def pulse_file(brief: str, action: str) -> Path:
@@ -966,136 +750,21 @@ def pulse_data(brief: str, action: str) -> dict:
     return d
 
 
-def next_step(w):
-    """What the piece of work needs next: (text, buttons), or None when it is finished. A session that is still open
-    (its tab not closed) is named, but the next step's buttons stay: an interactive session stays open after its work."""
-    step = _step(w)
-    b = w["brief"]
-    for a, what in (("build", "A build"), ("fix", "A fix"), ("audit", "An audit"), ("spec", "A spec"), ("revise", "A reply"), ("revise-audit", "A reply to the audit"), ("revise-questions", "A reply to your questions")):
-        if b and (t := running(a, b)):
-            open_ = ((f"{what} session is running (started {t}) and ends by itself; the buttons are for after it. ") if headless(a, b) else
-                     f"{what} session is open (started {t}). If it has finished, close it (/exit); the buttons are for after that. ")
-            if _COMPACT:                    # the Now list: title and state, one sentence, the session as a note under it
-                return work_item(w, step[0] if step else "", open_.strip()), step[1].replace("btn primary", "btn") if step else ""
-            open_ = (open_
-                     + (live(b, a) if a in ("build", "fix") else ""))
-            if not step:
-                return open_, ""
-            return open_ + "The work " + step[0], step[1].replace("btn primary", "btn")
-    if _COMPACT and step:
-        return work_item(w, step[0], ""), step[1]
-    return step
-
-
-def work_item(w, text, note):
-    """A piece of work in the Now list, laid out: its title with its state as a chip ("is being built: part 9 of 9 is
-    half done" -> chip "Being built", sentence "Part 9 of 9 is half done"), the sentence, and an open session as a note."""
-    state, _, rest = text.partition(": ") if ": " in text else ("", "", text)
-    cap = lambda s: s[:1].upper() + s[1:]
-    state = cap(re.sub(r"^is ", "", state))
-    return (f'<div class="w-head"><b class="w-title">{e(w["title"])}</b>{f"<span class=w-state>{state}</span>" if state else ""}</div>'
-            + (f'<p class="w-say">{cap(rest)}</p>' if rest else "")
-            + (f'<p class="w-note"><i class="w-dot"></i><span>{note}</span></p>' if note else ""))
-
-
-def audit_buttons(w):
-    """Read the audit, comment on it (pick findings, ask, disagree), and answer open comments."""
-    a = w["audit"]
-    if not a:
-        return ""
-    out = f'<a class="btn" href="{audits_url(w)}">Audit</a> <a class="btn" href="/doc/{a}#comment">Comment</a> '
-    if w["audit_comments"] == "open":
-        out += btn("revise-audit", "Answer audit comments", w["brief"]) + " "
-    elif w["audit_thread"]:
-        out += f'<a class="btn" href="/doc/{w["audit_thread"]}">Replies</a> '
-    return out
-
-
-def _step(w):
-    b = w["brief"]
+def last_session(w):
+    """(action, session id, when) of the newest session started on this work whose terminal is closed, else None: what
+    the Resume button reopens (claude --resume <id>), so nobody has to look up a session's name."""
+    b = w.get("brief")
     if not b:
-        return "has a design: write the brief.", btn("brief", "Write the brief", w["design"], True)
-    if not w["approved"]:
-        read = f'<a class="btn" href="/doc/{b}">Read</a> <a class="btn" href="/doc/{b}#comment">Comment</a> '
-        approve = f'<button type="button" class="btn" data-approve="{e(b)}">Approve</button>'
-        if w["comments"] == "open":
-            return ("has your comments: a session answers them and edits the brief.",
-                    read + btn("revise", "Answer comments", b, True) + " " + approve)
-        thread = f'<a class="btn" href="/doc/{w["thread"]}">Replies</a> ' if w["thread"] else ""
-        return "waits for your approval, or your comments.", read + thread + approve.replace('class="btn"', 'class="btn primary"')
-    if not w["build"]:
-        return "is approved: build it.", btn("build", "Build", b, True)
-    note = f'<a class="btn" href="/doc/{w["build"]}">Build note</a> '
-    rd = lambda r: (ROOT / r).read_text(encoding="utf-8") if r else None
-    plan = audit_plan(rd(b) or "", rd(w["build"]), rd(w["audit"]))
-    prog = "" if _COMPACT else build_progress(b, w["build"], w["audit"])
-    audit_link = audit_buttons(w)
-    if plan["next"]:
-        k, n, built = plan["next"], plan["n"], plan["built"]
-        verb = "Resume" if resuming(rd(w["build"])) else "Continue"
-        cont = btn("build", f"Skip audit: part {k} of {n}" if plan["pending"] else f"{verb}: part {k} of {n}", b, not plan["pending"])
-        if plan["pending"]:
-            return (f"has built part {built}: the brief plans an audit here, before part {k}.{prog}",
-                    note + btn("audit", f"Audit up to part {built}", b, True) + " " + cont)
-        if plan["fix"]:
-            return (f"is audited up to part {built}: comment on the audit which findings to fix, then press Fix: it records your picks and fixes them; Continue then builds part {k}.{prog}",
-                    note + audit_link + btn("fix", "Fix", b, True) + " " + btn("build", f"{verb}: part {k} of {n}", b))
-        if verb == "Resume":
-            act, finishing = active_part(rd(w["build"]))
-            say = f"part {act} is being finished, then part {k} of {n}" if finishing else f"part {k} of {n} is half done"
-            return f"is being built: {say}; Resume carries on in a fresh session.{prog}", note + cont
-        return f"is being built: part {k} of {n} next.{prog}", note + btn("audit", "Audit now", b) + " " + cont
-    if plan["pending"]:
-        return f"is built: audit it.{prog}", note + btn("audit", "Audit", b, True)
-    if not w["spec"]:
-        if plan["fix"]:
-            return ("is audited: comment on the audit which findings to fix, then press Fix: it records your picks and fixes them; then update the spec.",
-                    audit_buttons(w) + btn("fix", "Fix", b, True) + " " + btn("spec", "Update spec", b))
-        return "is audited and fixed: update the spec.", audit_buttons(w) + btn("spec", "Update spec", b, True)
-    return None
-
-
-def todo(doc, ws, raw=False):
-    cards = doc["decisions"]
-    by_id = {d["id"]: d for d in cards}
-    ids = lambda ds: " ".join(cid(d["id"], by_id) for d in ds)
-    drafts = [d for d in cards if d.get("status") == "draft"]
-    kept, fresh = [d for d in drafts if d.get("kept")], [d for d in drafts if not d.get("kept")]
-    opened = [d for d in cards if d.get("status", "open") == "open"]
-    board = '<a class="btn primary" href="#decisions">Open the board</a>'
-    real = [s for s in stages(doc) if s[0] != later_heading(doc)]
-    out = []
-    if not real:
-        out.append(("No stages yet: frame the project, then scope the first stage. Frame asks what it is for, cuts it into "
-                    "stages, sketches SPEC and puts the first foundational questions on the board.",
-                    btn("frame", "Frame the project", "", True)))
-    if INBOX.exists():
-        out.append((f"Your marks from the board ({ago(INBOX.stat().st_mtime)}) wait to be recorded.",
-                    btn("record", "Record them", primary=True) + f' <a class="btn" href="/doc/{rel(INBOX)}">Read</a>'))
-    if fresh:
-        out.append((f"{len(fresh)} proposed question(s) to keep or drop: {ids(fresh)}", board))
-    if kept:
-        out.append((f"{len(kept)} kept question(s) to research: {ids(kept)}", btn("research", "Research them", " ".join(d["id"] for d in kept), True)))
-    if opened:
-        out.append((f"{len(opened)} choice(s) wait for you: {ids(opened)}", board))
-    for w in ws:
-        if (nx := next_step(w)):
-            out.append((nx[0] if _COMPACT else f"<b>{e(w['title'])}</b> {nx[0]}", nx[1]))
-    if not out and real and all(d for _, items in real for d, _ in items):
-        out.append(("Every stage is done. Frame the next one: what it is for, its items, its first questions.",
-                    btn("frame", "Frame a stage", "", True)))
-    if not out:
-        out.append(("Nothing waits on you. Scope the next area below.", ""))
-    if raw:
-        return out
-    def box(t, b):
-        if '<ol class="plist">' not in t:
-            return f'<div class="todo"><div class="todo-text">{t}</div><div>{b}</div></div>'
-        head, rest = t.split('<ol class="plist">', 1)
-        return (f'<div class="todo track"><div class="track-head"><div class="todo-text">{head}</div><div class="track-btns">{b}</div></div>'
-                f'<div class="track-cols" aria-hidden="true"><span></span><span>Part</span><span>Cards</span><span>State</span></div>'
-                f'<ol class="plist">{rest}</div>')
-    return "".join(box(t, b) for t, b in out)
+        return None
+    found = []
+    for a in ACTIONS:
+        f = STATE / "sessions" / f"{a}--{Path(b).name}"
+        if f.exists() and not alive(a, b) and (sid := f.read_text().strip()):
+            found.append((f.stat().st_mtime, a, sid))
+    if not found:
+        return None
+    t, a, sid = max(found)
+    return a, sid, t
 
 
 def stage_states(section, items):
@@ -1109,44 +778,12 @@ def stage_states(section, items):
     return ["closed" if d else "" for d, _ in items]
 
 
-def progress(doc):
-    out, opened = [], False
-    for title, items in stages(doc):
-        n, total = sum(d for d, _ in items), len(items)
-        show = not opened and n < total and title != later_heading(doc)
-        opened = opened or show
-        states = stage_states(title, items)
-        lab = {"audited": " (built, audited)", "built": " (built, not yet audited)"}
-        lis = "".join(f'<li class="{"done" if s == "closed" else s}">{e(x)}<span class="hint">{lab.get(s, "")}</span></li>'
-                      for (_, x), s in zip(items, states))
-        na, nb = states.count("audited"), states.count("built")
-        segs = "".join(f'<i class="{c}" style="width:{100 * k / total:.0f}%"></i>' for c, k in (("", n), ("audited", na), ("built", nb)) if k)
-        extra = " &middot; ".join(x for x in (f"{na} audited" if na else "", f"{nb} built, not yet audited" if nb else "") if x)
-        out.append(f'<div class="panel"><h3><span>{e(title)}</span><span class="chip{" ok" if n == total else ""}">{f"{n + na + nb} of {total} built" if na + nb else f"{n} of {total}"}</span></h3>'
-                   f'<div class="meter stack">{segs}</div>'
-                   + (f'<div class="pmeta">{extra}; an item is ticked when its work closes (/spec).</div>' if extra else "")
-                   + f'<details{" open" if show else ""}><summary>Items</summary><ul class="items">{lis}</ul></details></div>')
-    return "".join(out) or '<p class="hint">No stages yet. Frame writes them as <code>### Stage</code> sections with <code>- [ ]</code> items in README.md, and they show here.</p>'
-
-
-def housekeeping(doc):
-    """Counts that should stay flat or shrink between pieces of work; growth is work piling up."""
-    later = next((items for t, items in stages(doc) if t == later_heading(doc)), [])
-    # git lists tracked + untracked-not-ignored files without walking .venv, data caches or node_modules
-    files = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True).stdout.splitlines()
-    tests = [f for f in files if re.match(r"(test_.*|.*_test|.*\.(test|spec))\.\w+$", Path(f).name) and (ROOT / f).exists()]
-    count = lambda d, g: len(list((ROOT / d).glob(g))) if (ROOT / d).exists() else 0
-    return (f'<p class="hint">{len(tests)} test files · {sum(not d for d, _ in later)} open on the {e(later_heading(doc))} list · '
-            f'{count("docs/notes", "*.md")} notes · {count("experiments", "*")} experiments '
-            f'<span title="These should stay flat or shrink between pieces of work. Growth is work piling up.">ⓘ</span></p>')
-
-
 # ---------------------------------------------------------------- the decisions board
 
 def is_explainer(u: str) -> bool:
-    """A link to a page that explains the card: a built HTML page, or a note in docs/notes."""
+    """A link to a page that explains the card: a built HTML page, or a note in <root>/notes."""
     u = u.split("#")[0]
-    return u.endswith(".html") or "docs/notes/" in u
+    return u.endswith(".html") or f"{wbrel()}/notes/" in u
 
 
 def explains(doc) -> dict:
@@ -1159,115 +796,6 @@ def explains(doc) -> dict:
     return {k: sorted(set(v), key=v.index) for k, v in out.items()}
 
 
-def card(d, blocks):
-    did, judg = d["id"], d.get("stakes", "judgment") == "judgment"
-    opts = []
-    for o in d["options"]:
-        rec = o["key"] == d["rec"]
-        opts.append(f'<label class="opt{" rec" if rec else ""}"><input type="radio" name="{did}" value="{e(o["key"])}"><span class="opt-body">'
-                    f'<span class="opt-head"><span class="opt-key">{e(o["key"])}</span> {o["label"]} {"<span class=rec-badge>Recommended</span>" if rec else ""}</span>'
-                    f'<span class="opt-what">{o.get("what", "")}</span>'
-                    + (f'<span class="opt-leads"><span class="arrow">→</span> {o["leads_to"]}</span>' if o.get("leads_to") else "") + "</span></label>")
-    ctx = "".join(f"<li>{c}</li>" for c in d.get("context", []))
-    caps = d.get("fig_caps", [])
-    figs = "".join(f'<figure class="fig">{f"<figcaption><span>{c}</span></figcaption>" if (c := caps[i] if i < len(caps) else "") else ""}{fig(p)}</figure>'
-                   for i, p in enumerate(d.get("figs", [])))
-    chal = "".join(f"<li>{c}</li>" for c in d.get("challenge", []))
-    chal = f'<div class="challenge"><p><b>Independent challenge.</b> A reviewer that did not write this card argues against it:</p><ul>{chal}</ul></div>' if chal else ""
-    rel_ = " ".join(f'<a class="chip" href="#{x}">{x}</a>' for x in d.get("depends", []))
-    feeds = " ".join(f'<a class="chip" href="#{x}">{x}</a>' for x in blocks.get(did, []))
-    rel_ = f'<p class="rel">{f"<span>Depends on {rel_}</span>" if rel_ else ""}{f"<span>Feeds {feeds}</span>" if feeds else ""}</p>' if rel_ or feeds else ""
-    expl = [(t, u) for t, u in d.get("links", []) if is_explainer(u)]
-    links = "".join(f'<a href="{e(u)}">{e(t)}</a>' for t, u in d.get("links", []) if not is_explainer(u))
-    expl = (f'<p class="explain">{"".join(f"<a class={chr(34)}btn{chr(34)} href={chr(34)}{e(u)}{chr(34)}>Read the explainer: {e(t)}</a>" for t, u in expl)}</p>' if expl else "")
-    text = f"""<div class="dec-text">{expl}<p class="why"><b>Why it matters.</b> {d.get("why", "")}</p>{f'<ul class="ctx">{ctx}</ul>' if ctx else ""}
-<fieldset class="opts-set"><legend>Options</legend>{"".join(opts)}</fieldset>
-<p class="rec-why"><b>Recommendation: {e(d["rec"])}.</b> {d.get("rec_why", "")}</p>{chal}
-<label class="note-l">Your note <textarea data-note="{did}" rows="2" placeholder="Optional: a condition, a doubt, a question"></textarea></label>{rel_}{f'<p class="links">Read more: {links}</p>' if links else ""}</div>"""
-    if figs:
-        text = f'<div class="dec-grid">{text}<div class="dec-figs">{figs}</div></div>'
-    stakes = '<span class="stakes judg">Needs your judgment</span>' if judg else '<span class="stakes dflt">Default is fine unless you disagree</span>'
-    head = (f'<div class="dec-head"><span class="dec-id">{did}</span><h3>{d["title"]}</h3>{stakes}<span class="state" data-state="{did}">Open</span></div>'
-            f'<p class="question">{d["question"]}</p>')
-    if judg:
-        return f'<article class="dec judgment" id="{did}" data-id="{did}" data-stakes="judgment">{head}{text}</article>'
-    rec_label = next(o["label"] for o in d["options"] if o["key"] == d["rec"])
-    return (f'<details class="dec default" id="{did}" data-id="{did}" data-stakes="default"><summary>{head}'
-            f'<p class="dflt-pick">Recommended: <b>{e(d["rec"])}</b>, {rec_label}</p></summary>{text}</details>')
-
-
-def draft(d):
-    did = d["id"]
-    opt = lambda k, head, what: (f'<label class="opt"><input type="radio" name="{did}" value="{k}"><span class="opt-body">'
-                                 f'<span class="opt-head">{head}</span><span class="opt-what">{what}</span></span></label>')
-    why = f'<p class="why"><b>Why ask.</b> {d["why"]}</p>' if d.get("why") else ""
-    return (f'<article class="dec draft" id="{did}" data-id="{did}" data-stakes="draft"><div class="dec-head"><span class="dec-id">{did}</span>'
-            f'<h3>{d["title"]}</h3><span class="stakes drafttag">Proposed question</span><span class="state" data-state="{did}">Open</span></div>'
-            f'<p class="question">{d["question"]}</p>{why}<fieldset class="opts-set draft-opts"><legend>Research this?</legend>'
-            f'{opt("keep", "Keep", "Work out the options and a recommendation.")}{opt("drop", "Drop", "Not needed, settled, or a default is fine.")}</fieldset>'
-            f'<label class="note-l">Your note <textarea data-note="{did}" rows="2" placeholder="Reword it, merge it, or say what you want to know"></textarea></label></article>')
-
-
-def board(doc):
-    cards, b = doc["decisions"], doc["board"]
-    drafts = [d for d in cards if d.get("status") == "draft"]
-    opened = [d for d in cards if d.get("status", "open") == "open"]
-    done = [d for d in cards if d.get("status") == "decided"]
-    blocks = {}
-    for d in cards:
-        for x in d.get("depends", []):
-            blocks.setdefault(x, []).append(d["id"])
-    meta = {d["id"]: dict(title=plain(d["title"]), rec=d["rec"], stakes=d.get("stakes", "judgment"), rev=d.get("rev", 1),
-                          labels={o["key"]: plain(o["label"]) for o in d["options"]}) for d in opened}
-    meta.update({d["id"]: dict(title=plain(d["title"]), rec="keep", stakes="draft", rev=d.get("rev", 1), draft=True,
-                               labels={"keep": "keep", "drop": "drop"}) for d in drafts})
-    secs = []
-    if drafts:
-        secs.append('<section id="g-drafts"><h2>Proposed questions</h2><p class="sec-lede">What a session thinks must be decided before this can be built. '
-                    'Keep, drop or reword each; add what is missing. Only kept questions get researched.</p>'
-                    '<div class="dflt-bar"><button type="button" class="btn" data-accept-sel=".dec.draft">Keep all not yet marked</button></div>'
-                    + "".join(draft(d) for d in drafts)
-                    + '<label class="note-l new-q">Questions to add <textarea data-note="_new" rows="3" placeholder="One per line"></textarea></label></section>')
-    groups = doc["groups"] or [dict(id=None, title="Open choices", lede="")]
-    for g in groups:
-        ds = [d for d in opened if g["id"] is None or d.get("group") == g["id"]]
-        if not ds:
-            continue
-        j = "".join(card(d, blocks) for d in ds if d.get("stakes", "judgment") == "judgment")
-        dd = [d for d in ds if d.get("stakes") == "default"]
-        dflt = (f'<div class="dflt-block"><div class="dflt-bar"><h3>Defaults ({len(dd)})</h3><p>Standard choices with little at stake. Open one to see the reasoning, or accept them together.</p>'
-                f'<button type="button" class="btn" data-accept-group>Accept these {len(dd)} recommendations</button></div>' + "".join(card(d, blocks) for d in dd) + "</div>") if dd else ""
-        secs.append(f'<section id="g-{g["id"]}"><h2>{g["title"]}</h2><p class="sec-lede">{g.get("lede", "")}</p>{j}{dflt}</section>')
-    if done:
-        items = "".join(f'<li id="{d["id"]}"><b>{d["id"]}</b> {d["title"]}: {e(str(d.get("choice", "")))}</li>' for d in done)
-        secs.append(f'<section id="decided"><h2>Decided</h2><ul>{items}</ul></section>')
-    lede = b.get("lede", "") or ("Nothing open: press Scope on the Overview tab." if not (drafts or opened) else "")
-    body = f"""<header class="board-top"><p class="lede"><b>{e(b.get("title", "Decisions"))}.</b> {lede} Mark each card, add notes, then press Send.</p></header>
-<div class="toolbar"><div class="progress"><span id="prog-text"></span><span class="bar"><span id="prog-bar"></span></span></div>
-<div class="filters"><button type="button" class="btn f on" data-filter="all">All</button><button type="button" class="btn f" data-filter="judgment">Needs judgment</button><button type="button" class="btn f" data-filter="open">Not chosen yet</button></div>
-<div class="actions"><button type="button" class="btn primary" id="export">Send</button><button type="button" class="btn" id="reset">Clear</button></div></div>
-{"".join(secs)}
-<dialog id="exp-dlg"><h2>Your choices</h2><p id="exp-msg"></p><textarea id="exp-txt" rows="14" readonly></textarea><form method="dialog"><button class="btn primary">Close</button></form></dialog>"""
-    key = "workbench-" + re.sub(r"\W", "-", str(ROOT))
-    js = f"<script>const META = {json.dumps(meta)}, BOARD = {json.dumps(b.get('title', 'Decisions'))}, KEY = {json.dumps(key)};\n{(HERE / 'decisions.js').read_text(encoding='utf-8')}</script>"
-    return body, js
-
-
-# ---------------------------------------------------------------- views: a left rail and four pages (Now, Build, Cards, Library)
-# One spine: stage -> part -> card -> finding. Every view shares the rail; card chips link to /cards?c=ID and open the
-# card panel where they are clicked; parts link to /build?w=<work>#part-k; findings to /build?w=<work>#<label>.
-
-_COMPACT = False                                   # next_step / _step without the progress track and the live strip
-
-
-def todo_items(doc, ws) -> list[tuple[str, str]]:
-    """todo()'s (text, buttons) items, without the build track: the Now view's list."""
-    global _COMPACT
-    _COMPACT = True
-    try:
-        return todo(doc, ws, raw=True)
-    finally:
-        _COMPACT = False
 
 
 ACTIONS = ("build", "fix", "audit", "spec", "revise", "revise-audit", "revise-questions")
@@ -1285,21 +813,6 @@ def marker_label(a, brief) -> str:
 def live_sessions(ws) -> list:
     """(work, action, started, label) of every running session."""
     return [(w, a, t, marker_label(a, w["brief"])) for w in ws for a in ACTIONS if w.get("brief") and (t := running(a, w["brief"]))]
-
-
-def live_session(ws):
-    """(work, action, started) of the first running session, or None."""
-    ls = live_sessions(ws)
-    return ls[0][:3] if ls else None
-
-
-def current_work(ws, name=None):
-    """The work a view is about: the named one, else the one a session runs on, else the first with a build note."""
-    if name and (w := next((w for w in ws if w["name"] == name), None)):
-        return w
-    if (ls := live_session(ws)):
-        return ls[0]
-    return next((w for w in ws if w.get("build")), ws[0] if ws else None)
 
 
 def active_part(note: str) -> tuple[int | None, bool]:
@@ -1323,47 +836,8 @@ def part_count(w) -> tuple[int, int]:
     return (n if nxt is None else min(n, (act if finishing else nxt) - 1)), n
 
 
-def wurl(w, frag=""):
-    return f'/?w={urllib.parse.quote(w["name"])}' + (f"#{frag}" if frag else "")
-
-
-def rail(view, doc, ws) -> str:
-    g = git()
-    ls = live_session(ws)
-    items = todo_items(doc, ws)
-    waits = bool(items) and not items[0][0].startswith("Nothing waits")
-    dot = "run" if ls else "wait" if waits else ""
-    w = current_work(ws)
-    built, n = part_count(w)
-    cards = doc["decisions"]
-    nopen = sum(d.get("status", "open") in ("open", "draft") for d in cards)
-    try:
-        nfind = sum(f["o"] in OPEN for d in audit_data(w, doc=doc).values() for f in d["fs"]) if w else 0
-    except Exception:                       # the rail must render whatever an audit file holds
-        nfind = 0
-    link = lambda v, href, label, extra="": (f'<a href="{href}" class="{"on" if v == view else ""}"' + (' aria-current="page"' if v == view else "")
-                                             + f'><span class="r-l">{label}</span>{extra}</a>')
-    nav = (link("now", "/", "Now", f'<i class="rdot {dot}" title="{"a session is running" if dot == "run" else "something waits on you" if dot else "idle"}"></i>')
-           + (link("map", "/map", "Map") if map_file() else "")
-           + link("cards", "/cards", "Cards", f'<span class="r-n{" warn" if nopen else ""}">{nopen or len(cards)}</span>')
-           + link("audits", "/audits", "Audits", f'<span class="r-n{" warn" if nfind else ""}" title="open findings">{nfind}</span>' if nfind else "")
-           + link("library", "/library", "Library"))
-    return (f'<nav class="rail" aria-label="Views"><a class="r-proj" href="/">{e(doc["board"].get("project", ROOT.name))}</a>'
-            f'<span class="r-branch">{e(g["branch"])}</span><div class="r-nav">{nav}</div>'
-            f'<p class="r-foot"><b>{g["dirty"]}</b> uncommitted files<br>last commit {e(g["last"])}</p></nav>')
-
-
-def shell(view, title, body, scripts="", doc=None, ws=None) -> str:
-    doc = doc or load()
-    ws = ws if ws is not None else work()
-    return page(title, f'<div class="shell">{rail(view, doc, ws)}<main class="view v-{view}">{body}</main></div>'
-                       f'<div id="toast" role="status"></div>', COMMON_JS + scripts + panel_js(doc))
-
-
 # ---- audits: what each found, what you picked, what was fixed (and with which test), what was deferred
 
-OUTCOME = {"waiting": "waits for your pick", "tofix": "to fix", "fixing": "being fixed", "fixed": "fixed", "deferred": "deferred", "skipped": "not picked"}
-OPEN = ("waiting", "tofix", "fixing")
 
 
 def audit_secs(txt: str) -> dict[int, str]:
@@ -1452,183 +926,7 @@ def audit_stats(d) -> dict:
     return dict(n=len(fs), n_pick=n_pick, n_done=n_done, phase=phase, cls=cls, counts=counts, status=d["status"], o=c)
 
 
-def audits_url(w, frag="") -> str:
-    return f'/audits?w={urllib.parse.quote(w["name"])}' + (f"#{frag}" if frag else "")
-
-
-def outcome_bar(s, big=False) -> str:
-    """The audit's findings as one bar, a segment per outcome, and the counts in words beside it."""
-    n = s["n"] or 1
-    order = ("fixed", "deferred", "fixing", "tofix", "waiting", "skipped")
-    segs = "".join(f'<i class="o-{o}" style="flex-grow:{s["o"][o]}"></i>' for o in order if s["o"][o])
-    words = ", ".join(f'<span class="o-{o}">{s["o"][o]} {OUTCOME[o]}</span>' for o in order if s["o"][o])
-    return (f'<span class="obar{" big" if big else ""}" role="img" aria-label="{e(re.sub("<[^>]+>", "", words))}">{segs}</span>'
-            f'<span class="owords">{words}</span>') if s["n"] else '<span class="owords">no findings</span>'
-
-
-def sev_words(s) -> str:
-    return ", ".join(f'<span class="sv-{k}">{n} {k}</span>' for k, n in s["counts"].items())
-
-
-def audit_brief(w, k, d) -> str:
-    """The audit after a part, on the Now page's part row: how it went in one line, and the way to its findings."""
-    s = audit_stats(d)
-    return (f'<div class="audbrief"><p><b>Audit after part {k}</b> <span class="hint">parts {e(d["covers"])}'
-            f'{", " + e(d["date"]) if d["date"] else ""}</span></p><p class="ab-out">{outcome_bar(s)}</p>'
-            + (f'<p class="ab-v">{md_inline(d["verdict"][:320])}{"…" if len(d["verdict"]) > 320 else ""}</p>' if d["verdict"] else "")
-            + f'<p><a href="{audits_url(w, f"after-{k}")}">The {s["n"]} findings and what became of them</a></p></div>')
-
-
-def finding_row(w, k, f, by_id) -> str:
-    where, gist = finding_gist(f)
-    o = f["o"]
-    cards = "".join(chip(c, by_id, {}, None, short=True).replace(" again", "") for c in sorted(set(f["cards"]) | set(f["via"])) if c in by_id)
-    meta = (f'<code>{e(where.replace(chr(96), ""))}</code>' if where else "") + (f'<span class="au-cards">touches {cards}</span>' if cards else "")
-    res = ""
-    if f["defer"]:
-        res = f'<p class="au-res">Deferred to <b>{e(f["defer"])}</b></p>'
-    elif o == "tofix" and not f["change"]:
-        res = '<p class="au-res hint">Picked; no fix recorded yet.</p>'
-    fixtxt = ""
-    if f["change"] or f["test"]:
-        fixtxt = (f'<p class="au-fixfull"><b>{dict(tofix="Planned", fixing="Planned", deferred="Why").get(o, "Changed")}.</b> {md_inline(f["change"])}</p>'
-                  + (f'<p>Shown by {md_inline(f["test"] if chr(96) in f["test"] else chr(96) + f["test"] + chr(96))}</p>' if f["test"] else "")
-                  + mini_md(f["detail"]))
-    full = mini_md(f.get("body", ""))
-    more = (f'<details class="ffull"><summary>The finding{" and the fix" if f["detail"] or f["change"] else ""} in full</summary><div class="ftext">'
-            f'<p><b>{e(f["summary"])}</b></p>{full}'
-            + fixtxt + '</div></details>')
-    return (f'<li class="f au-f o-{o} s-{f["sev"]}" id="a{k}-{f["label"]}" data-o="{o}"><a class="au-id" href="#a{k}-{f["label"]}" title="{f["sev"]}">{e(f["label"])}</a>'
-            f'<div class="au-main"><p class="au-claim">{e(gist)}</p>{f"<p class=au-meta>{meta}</p>" if meta else ""}{res}{more}</div>'
-            f'<span class="au-o">{OUTCOME[o]}</span></li>')
-
-
-SEV_NAME = {"high": "High", "medium": "Medium", "low": "Low", "info": "Info"}
-
-
-def audit_section(w, k, d, by_id, fixing=False) -> str:
-    """An open audit: its findings grouped by severity, a line each with its state. A closed one: one line, folded."""
-    s = audit_stats(d)
-    pick = (f'<p class="au-pick"><a class="btn primary" href="/doc/{w["audit"]}#comment">Pick the fixes</a>'
-            f'<span class="hint">say which to fix, which to accept as deviations, which to skip</span></p>') if d["picks"] is None and not s["n_pick"] else ""
-    groups = "".join(
-        f'<h3 class="au-sev sv-{sv}">{SEV_NAME.get(sv, sv)} <span class="hint">{len(g)}</span></h3>'
-        f'<ol class="au-fs">{"".join(finding_row(w, k, f, by_id) for f in g)}</ol>'
-        for sv in SEV if (g := [f for f in d["fs"] if f["sev"] == sv]))
-    extra = "".join(f'<li><b>{e(x["label"])}</b> {md_inline(x["text"][:240])}</li>' for x in d["extra"])
-    phase = "A fix session is working on the picked findings." if fixing and s["cls"] != "ok" else s["phase"]
-    head = (f'<h2>Audit after part {k}</h2><span class="hint">parts {e(d["covers"])}{", " + e(d["date"]) if d["date"] else ""}'
-            f' · {s["n"]} findings: {sev_words(s)}</span>')
-    inner = ((f'<p class="au-v">{md_inline(d["verdict"])}</p>' if d["verdict"] else "") + pick + groups
-             + (f'<details class="au-extra"><summary>Also changed in the fix session, not a finding of this audit</summary><ul>{extra}</ul></details>' if extra else ""))
-    if s["cls"] == "ok":
-        return (f'<details class="au au-closed" id="after-{k}"><summary class="au-h">{head}'
-                f'<span class="au-phase ok">{phase}</span></summary>{inner}</details>')
-    return (f'<section class="au" id="after-{k}"><header class="au-h">{head}</header>'
-            f'<div class="au-sum"><p class="au-phase {"run" if fixing else s["cls"]}">{phase}</p><p class="au-bar">{outcome_bar(s, True)}</p></div>{inner}</section>')
-
-
-def audit_ledger(w, ad, plan) -> str:
-    """Every audit the brief plans and every one that ran, in part order: how each went, or that it is still to come."""
-    rows = []
-    done = sorted(ad)
-    for k in sorted(set(plan["due"]) | set(done)):
-        if k in ad:
-            s = audit_stats(ad[k])
-            rows.append(f'<li class="lg-row"><a href="#after-{k}"><b>After part {k}</b></a><span class="hint">parts {e(ad[k]["covers"])}</span>'
-                        f'<span class="lg-out">{outcome_bar(s)}</span><span class="lg-st {s["cls"]}">{s["phase"]}</span></li>')
-        else:
-            later = next((x for x in done if x > k), None)
-            word = (f"not run; the audit after part {later} covers it" if later else
-                    "due now" if plan["pending"] == k else "planned" if k > plan["built"] else "not run yet")
-            rows.append(f'<li class="lg-row lg-plan"><b>After part {k}</b><span class="hint">{word}</span></li>')
-    return f'<ol class="ledger">{"".join(rows)}</ol>' if rows else ""
-
-
-AUDITS_JS = r"""<script>
-(() => {
-  const bs = document.querySelectorAll("[data-of]");
-  bs.forEach(b => b.addEventListener("click", () => {
-    bs.forEach(x => x.classList.toggle("on", x === b));
-    const f = b.dataset.of.split(" ").filter(Boolean);
-    document.querySelectorAll(".au-f").forEach(li => li.hidden = f.length > 0 && !f.includes(li.dataset.o));
-  }));
-})();
-</script>"""
-
-
-def view_audits(name=None) -> str:
-    doc = load()
-    ws = work()
-    by_id = {d["id"]: d for d in doc["decisions"]}
-    w = current_work(ws, name)
-    others = "".join(f'<a class="wsel{" on" if x is w else ""}" href="{audits_url(x)}">{e(x["title"].split(":")[0])}</a>' for x in ws) if len(ws) > 1 else ""
-    if not (w and w.get("brief")):
-        body = '<header class="vhead"><h1>Audits</h1></header><p class="hint">No brief yet, so nothing to audit.</p>'
-        return shell("audits", "Audits", body, "", doc, ws)
-    rd = lambda r: (ROOT / r).read_text(encoding="utf-8") if r else None
-    plan = audit_plan(rd(w["brief"]) or "", rd(w["build"]), rd(w["audit"]))
-    ad = audit_data(w, doc=doc)
-    fixing = bool(ad) and bool(running("fix", w["brief"]))
-    if fixing:                               # a fix session is running: the latest audit's picked, unfixed findings are being fixed
-        for f in ad[max(ad)]["fs"]:
-            if f["o"] == "tofix":
-                f["o"] = "fixing"
-    links = "".join(f'<a class="btn" href="{h}">{t}</a>' for t, h in (("Read the audit file", f'/doc/{w["audit"]}' if w.get("audit") else ""),
-                    ("Comment on the audit", f'/doc/{w["audit"]}#comment' if w.get("audit") else ""), ("Build note", f'/doc/{w["build"]}' if w.get("build") else "")) if h)
-    head = (f'<header class="vhead"><h1>Audits</h1><a class="hint" href="{wurl(w)}">{e(w["title"])}</a>{f"<nav class=wsels>{others}</nav>" if others else ""}'
-            f'<span class="au-links">{links}</span></header>')
-    lede = ('<p class="sec-lede">An independent session checks the built parts against the brief, the design and the cards. '
-            'You pick which findings to fix; a fix session records each as the change it made and the test that shows it, or defers it to a later id.</p>')
-    ledger = audit_ledger(w, ad, plan)
-    if not ad:
-        body = head + lede + (ledger or "") + '<p class="hint">No audit has run on this work yet.</p>'
-        return shell("audits", "Audits", body, "", doc, ws)
-    allfs = [f for d in ad.values() for f in d["fs"]]
-    c = collections.Counter(f["o"] for f in allfs)
-    filt = ('<div class="cfilt au-filt" role="group" aria-label="Show findings">'
-            + f'<button type="button" class="btn on" data-of="">All {len(allfs)}</button>'
-            + "".join(f'<button type="button" class="btn" data-of="{v}">{t} {n}</button>' for t, v, n in
-                      (("Open", "waiting tofix", c["waiting"] + c["tofix"]), ("Fixed", "fixed", c["fixed"]), ("Deferred", "deferred", c["deferred"]), ("Not picked", "skipped", c["skipped"])) if n)
-            + '</div>')
-    last = max(ad)
-    secs = "".join(audit_section(w, k, ad[k], by_id, fixing and k == last) for k in sorted(ad, reverse=True))
-    body = head + lede + ledger + secs
-    return shell("audits", "Audits", body, AUDITS_JS + BUILD_JS, doc, ws)
-
-
 # ---- Now
-
-def doing(w, a) -> str:
-    """What a session is doing, in a few plain words."""
-    built, n = part_count(w)
-    act, finishing = active_part((ROOT / w["build"]).read_text(encoding="utf-8")) if w.get("build") else (None, False)
-    return {"build": (f"Part {act} being finished, then part {next_part((ROOT / w['build']).read_text(encoding='utf-8'))} of {n}" if finishing else
-                      f"Part {built + 1} of {n} being built" if n and built < n else "Being built"),
-            "fix": "Audit findings being fixed", "audit": "Built parts being audited", "spec": "Spec being updated",
-            "revise": "Your comments on the brief being answered", "revise-audit": "Your comments on the audit being answered", "revise-questions": "Your questions on the build being answered"}.get(a, a)
-
-
-def band(doc, ws) -> str:
-    """The one bold element: the running session, or else the next action, in the same place and shape."""
-    lss = live_sessions(ws)
-    if lss:
-        out = []
-        for w, a, t, label in lss:
-            where = label or doing(w, a)
-            what = ""
-            btns = (f'<a class="btn" href="/doc/{w["build"]}">Build note</a>' if w.get("build") else "") + \
-                   (f'<a class="btn" href="{audits_url(w)}">Audit</a>' if w.get("audit") else "")
-            strip = live(w["brief"], a) if a in ("build", "fix") else ""
-            out.append(f'<div class="b-sess"><div class="b-top">{f"<span class=b-kind>{what}</span>" if what else ""}'
-                       f'<b class="b-what">{e(where or w["title"])}</b><span class="b-when">{e(w["title"].split(":")[0])}, started {e(t)}</span></div>'
-                       f'{strip}<div class="b-btns">{btns}</div></div>')
-        head = f'<h2 class="b-h"><span class="b-pulse"></span>Running now{f": {len(lss)} sessions" if len(lss) > 1 else ""}</h2>'
-        return f'<section class="band run" aria-label="Running now">{head}{"".join(out)}</section>'
-    items = todo_items(doc, ws)
-    t, b = next(((t, b) for t, b in items if b), items[0] if items else ("Nothing waits on you.", ""))
-    return (f'<section class="band next" aria-label="Next"><div class="b-top"><span class="b-kind">Next</span></div>'
-            f'<div class="b-text">{t}</div><div class="b-btns">{b}</div></section>')
 
 
 def note_items(note: str) -> dict:
@@ -1647,265 +945,6 @@ def note_items(note: str) -> dict:
                 (its[-1][2][-1] if its[-1][2] else its[-1])[1] += " " + ln.strip()
         out[int(m[1])] = its
     return out
-
-
-def checklist(its, planned=()) -> str:
-    untick = lambda t: re.sub("\x60([^\x60]+)\x60", r"\1", t).replace("**", "")
-    def li(d, t, subs):
-        if not subs:
-            return f'<li class="{"done" if d else ""}">{e(untick(t))}</li>'
-        inner = "".join(f'<li class="{"done" if sd else ""}">{e(untick(st))}</li>' for sd, st in subs)
-        return (f'<li class="group {"done" if d else ""}"><b>{e(untick(t).rstrip(":"))}</b> '
-                f'<span class="subcount">{sum(sd for sd, _ in subs)} of {len(subs)} steps</span><ul class="items sub">{inner}</ul></li>')
-    if its:
-        return f'<ul class="items">{"".join(li(*it) for it in its)}</ul>'
-    if planned:
-        return (f'<p class="hint">Not started. The brief sets these {len(planned)} statements for it:</p>'
-                f'<ul class="items">{"".join(f"<li class=planned>{e(untick(t))}</li>" for t in planned)}</ul>')
-    return '<p class="hint">Not started, and the brief lists no statements for it.</p>'
-
-
-def stage_list(w, by_id) -> str:
-    """Every part of the current work: number, title, a bar of its ticked statements and its state; open, it shows the
-    build note's checklist for it and the audit that followed it, findings and all. The part in progress starts open."""
-    if not (w and w.get("brief")):
-        return ""
-    btxt = (ROOT / w["brief"]).read_text(encoding="utf-8")
-    ps = parts(btxt)
-    if not ps:
-        return ""
-    note = (ROOT / w["build"]).read_text(encoding="utf-8") if w.get("build") else ""
-    its_by = note_items(note)
-    nxt = next_part(note) if note else 1
-    act, finishing = active_part(note) if note else (nxt, False)
-    due = set(audit_plan(btxt, None, None)["due"])
-    pc = part_cards(btxt)
-    ad = audit_data(w)
-    building = bool(running("build", w["brief"])) and not marker_label("build", w["brief"])
-    waits_ = waiting(btxt, {c["id"]: c.get("status", "open") for c in load()["decisions"]})
-    rows = []
-    for k, title in ps:
-        its = its_by.get(k, [])
-        ticked, total = sum(i[0] for i in its), len(its)
-        done = bool(its) and ticked == total
-        if done:
-            word, cls = f"built, {total} statements", "done"
-        elif k in waits_:
-            word, cls = f"waits on {', '.join(waits_[k])}", "wait"
-        elif k == act:
-            word, cls = ("being finished" if finishing else "being built" if building else "next") + (f", {ticked} of {total}" if total else ""), "now"
-            word = word if building or not finishing else f"partly built, {ticked} of {total}"
-        elif k == nxt:                              # next, after the earlier part being finished
-            word, cls = "next", ""
-        elif ticked:                                # left open behind the current part (a statement still to tick)
-            word, cls = f"partly built, {ticked} of {total}", ""
-        else:
-            word, cls = "not started", ""
-        bar = f'<span class="pl-bar"><i style="width:{100 * ticked / total if total else 0:.0f}%"></i></span>'
-        aud, block = "", ""
-        if k in ad:
-            s = audit_stats(ad[k])
-            aud = f'<span class="pl-aud {s["cls"]}">audit: {s["n_done"]} of {s["n_pick"]} picked closed</span>' if s["n_pick"] else f'<span class="pl-aud {s["cls"]}">audited</span>'
-            block = audit_brief(w, k, ad[k])
-        elif k in due:
-            aud = '<span class="pl-aud plan">audit planned after</span>'
-        chips = "".join(chip(i, by_id, {}, None, short=True) for i in pc.get(k, []) if i in by_id)
-        planned = brief_statements(btxt, k) if not its else ()
-        more = (f'<div class="pl-more"><p class="pl-cards"><span class="hint">Cards</span> {chips}'
-                + (f' <a class="pl-read" href="/doc/{w["build"]}">Build note</a>' if its else "") + f'</p>{checklist(its, planned)}{block}</div>')
-        rows.append(f'<details class="pl-row {cls}" id="part-{k}"{" open" if cls == "now" else ""}><summary><span class="pl-n">{k}</span>'
-                    f'<span class="pl-t">{e(title)}</span>{bar}<span class="pl-st">{word}</span>{aud}</summary>{more}</details>')
-    return f'<div class="partlist">{"".join(rows)}</div>'
-
-
-STEP_NAME = {"build": "Build", "fix": "Fix", "audit": "Audit", "spec": "Spec", "revise": "Approve", "revise-audit": "Fix", "revise-questions": "Build"}
-
-
-STEP_MEANING = {
-    "scope": "The questions that block building, as draft cards; you keep, drop or reword them.",
-    "research": "Each kept question explained on a page: options, evidence, a recommendation, an independent challenge.",
-    "decide": "You choose on each card; a session records the choices in the cards, SPEC and README.",
-    "design": "How the code will be laid out to carry out the cards.",
-    "brief": "The design cut into parts, each with the statements a build must make true.",
-    "approve": "You read the brief and approve it, or comment and a session answers.",
-    "build": "A session per part: code and tests until the build note ticks every statement.",
-    "audit": "An independent session checks the built parts against brief, design and cards.",
-    "fix": "You pick which findings to fix; a session fixes them.",
-    "spec": "SPEC and README are brought up to date and the stage closes.",
-}
-
-
-PHASE_JS = """<script>
-// one phase open at a time; the others fold sideways to a tab. A click on a tab opens it; the choice survives the page's auto-reload
-{ const box = document.querySelector(".phases"), cur = (box.querySelector(".ph.cur") || {}).dataset?.ph;
-  const show = name => box.querySelectorAll(".ph").forEach(p => { const on = p.dataset.ph === name;
-    p.classList.toggle("open", on); p.querySelector(".ph-tab").setAttribute("aria-expanded", on); });
-  const s = JSON.parse(sessionStorage.getItem("wb-ph") || "null");
-  if (s && s.cur === cur) show(s.open);                       // a phase change on the server brings the focus back to the current one
-  box.addEventListener("click", ev => { const t = ev.target.closest(".ph-tab"); if (!t) return;
-    const name = t.parentElement.dataset.ph; show(name); sessionStorage.setItem("wb-ph", JSON.stringify({cur, open: name})); }); }
-</script>"""
-
-
-def flow(doc, ws, w, others="") -> str:
-    """The whole workflow for the current work, one box per step: what it is, where it stands, a link to its file.
-    The step that runs now, or is next, is marked."""
-    cards = doc["decisions"]
-    n_open = sum(c.get("status", "open") in ("open", "draft") for c in cards)
-    lss = live_sessions(ws)
-    run = {}
-    for x, a, _, lab in lss:
-        if x is w:
-            run[{"revise": "approve", "revise-audit": "fix", "revise-questions": "build"}.get(a, a)] = lab
-    st = {}
-    fresh = sum(c.get("status") == "draft" and not c.get("kept") for c in cards)
-    kept = sum(c.get("status") == "draft" and bool(c.get("kept")) for c in cards)
-    opn = sum(c.get("status", "open") == "open" for c in cards)
-    dec = len(cards) - fresh - kept - opn
-    st["scope"] = ("now", f"{fresh} questions to keep or drop", "/cards") if fresh else ("done", f"{len(cards)} questions", "/cards")
-    st["research"] = ("now" if kept and not fresh else "", f"{kept} kept questions to research", "/cards") if kept else ("done", f"{opn + dec} researched", "/cards")
-    st["decide"] = ("now" if opn and not (fresh or kept) else "", f"{opn} wait on your choice", "/cards") if opn else ("done", f"{dec} of {len(cards)} decided", "/cards")
-    if not w:
-        st["design"] = ("now" if not n_open else "", "not started", "")
-        for k in ("brief", "approve", "build", "audit", "fix", "spec"):
-            st[k] = ("", "", "")
-    else:
-        rd = lambda r: (ROOT / r).read_text(encoding="utf-8") if r else None
-        plan = audit_plan(rd(w["brief"]) or "", rd(w["build"]), rd(w["audit"])) if w["brief"] else None
-        built, n = part_count(w)
-        ad = audit_data(w)
-        s = audit_stats(ad[max(ad)]) if ad else None
-        st["design"] = ("done", "written", f'/doc/{w["design"]}') if w["design"] else ("now", "not written", "")
-        st["brief"] = ("done", f"{n} parts" if n else "written", f'/doc/{w["brief"]}') if w["brief"] else ("", "not written", "")
-        st["approve"] = (("done", "approved", f'/doc/{w["brief"]}') if w["approved"] else
-                         ("", "", "") if not w["brief"] else ("now", "waits on you" if w["comments"] != "open" else "your comments open", f'/doc/{w["brief"]}'))
-        st["build"] = ("done" if plan and not plan["next"] else "", f"{built} of {n} parts built" if n else ("not started" if not w["build"] else "started"), "#parts")
-        due = plan["due"] if plan else []
-        st["audit"] = ("done" if plan and due and set(due) <= set(plan["done"]) else "",
-                       f'{len(plan["done"])} of {len(due)} planned audits done' if plan else "", audits_url(w) if w["audit"] else "")
-        st["fix"] = ("done" if s and s["n_pick"] and s["n_done"] >= s["n_pick"] and not (plan and plan["fix"]) else "",
-                     f'{s["n_done"]} of {s["n_pick"]} picked fixes done' if s and s["n_pick"] else ("nothing picked yet" if s else ""), audits_url(w, f"after-{max(ad)}") if s else "")
-        st["spec"] = ("done", "updated", "") if w["spec"] else ("", "", "")
-        if not run and w["brief"] and w["approved"] and plan:        # mark the next step
-            nxt = ("audit" if plan["pending"] else "fix" if plan["fix"] else "build" if plan["next"] else "spec" if not w["spec"] else None)
-            if nxt and st[nxt][0] != "done":
-                st[nxt] = ("now",) + st[nxt][1:]
-    # the phases: steps a session runs, and (you) the points where the user acts; work loops inside a phase
-    you = {"keep": ("Keep or drop the questions", "now" if fresh else ("done" if not fresh else "")),
-           "choose": ("Choose on the cards", "now" if opn and not (fresh or kept) else ("done" if not opn else "")),
-           "approve": ("Approve the brief", st["approve"][0]),
-           "pick": ("Pick the fixes", "done" if st["fix"][0] == "done" else "")}
-    phases = [("Decide", "repeats", "a design or build that meets a new question sends it back here",
-               [("scope", "Scope"), ("you", "keep"), ("research", "Research"), ("you", "choose"), ("decide", "Record")]),
-              ("Plan", "until approved", "a comment on the brief gets an answer and a revised brief",
-               [("design", "Design"), ("brief", "Brief"), ("you", "approve")]),
-              ("Build", "per part", "build a part; at the planned parts an audit; you pick fixes; then the next part",
-               [("build", "Build a part"), ("audit", "Audit"), ("you", "pick"), ("fix", "Fix")]),
-              ("Close", "", "then the next stage starts at Decide", [("spec", "Spec")])]
-    def step(kind, label_or_you):
-        if kind == "you":
-            k = label_or_you
-            label, state = you[k]
-            return (f'<li class="ph-s you {state}" title="You act here"><span class="ph-n">{label}</span>'
-                    f'<span class="you-chip">you</span></li>')
-        k, label = kind, label_or_you
-        state, words, href = st[k]
-        if k in run:
-            state, words, href = "run", run[k] or doing(w, {"approve": "revise"}.get(k, k)), "#top"
-        name = f'<a href="{href}">{e(label)}</a>' if href else e(label)
-        return (f'<li class="ph-s {state}" title="{e(STEP_MEANING.get(k, ""))}"><span class="ph-n">{name}</span>'
-                f'{f"<span class=ph-w>{e(words)}</span>" if words else ""}</li>')
-    def ph_state(steps):
-        ks = [kd for kd, _ in steps if kd != "you"]
-        if any(k in run or st[k][0] in ("now", "run") for k in ks) or any(you[k][1] == "now" for kd, k in steps if kd == "you"):
-            return "cur"
-        return "done" if all(st[k][0] == "done" for k in ks) else ""
-    states = [ph_state(ph[3]) for ph in phases]
-    if "cur" not in states and "" in states:                 # nothing due: the first unfinished phase is where the work is
-        states[states.index("")] = "cur"
-    def mark(kd_k_list):                                         # what a closed phase shows: the step running or due, else its state
-        for kd, k in kd_k_list:
-            if kd != "you" and kd in run:
-                return "running"
-        for kd, k in kd_k_list:
-            if (kd == "you" and you[k][1] == "now") or (kd != "you" and st[kd][0] == "now"):
-                return "due"
-        return ""
-    cols = "".join(f'<section class="ph {s}{" open" if s == "cur" else ""}" data-ph="{t}">'
-                   f'<button type="button" class="ph-tab" aria-expanded="{"true" if s == "cur" else "false"}" title="Open {t}">'
-                   f'<span class="ph-t">{t}</span>{f"<span class=ph-m>{mark(steps)}</span>" if mark(steps) else ""}</button>'
-                   f'<div class="ph-body"><h3><span class="ph-t">{t}</span><span class="ph-loop" title="{e(note)}">{f"⟲ {lp}: " if lp else ""}{e(note)}</span></h3>'
-                   f'<ol>{"".join(step(kd, k) for kd, k in steps)}</ol></div></section>'
-                   for (t, lp, note, steps), s in zip(phases, states))
-    framed = (ROOT / "SPEC.md").exists() and bool(stages(doc))
-    brief = f'<a class="ph-brief" href="/doc/{w["brief"] or w["design"]}">{e(w["title"])}</a>' if w else ""
-    frame = (f'<span class="ph-fr {"done" if framed else "now"}" title="Done once per project: purpose, README stages, SPEC skeleton, scaffolding">'
-             f'<span class="ph-t">Frame</span><span class="ph-m">{"once" if framed else "start with /workbench:frame"}</span></span>')
-    return (f'<div class="phases">{frame}{cols}</div>{PHASE_JS}'
-            f'<p class="ph-key"><span><span class="you-chip">you</span> marks where you act; click a phase to see its steps.</span>'
-            f'{f"<span class=ph-for>This stage: {brief}{others}</span>" if brief else ""}</p>')
-
-
-def stage_row(doc, w) -> str:
-    """The README's stages, each with its closed items; the current work's stage marked."""
-    out = []
-    for t, its in stages(doc):
-        if t == later_heading(doc):
-            continue
-        head = t.split(":")[0].strip()
-        cur = bool(w) and w["title"].startswith(head)
-        closed = sum(d for d, _ in its)
-        cls = "done" if closed == len(its) else "now" if cur else ""
-        name = re.sub(r"\s*\(done\)$", "", t)
-        out.append(f'<li class="sr {cls}"><b>{e(head)}</b><span class="sr-t">{e(name.split(":", 1)[1].strip() if ":" in name else name)}</span>'
-                   f'<span class="sr-n">{closed} of {len(its)} README items closed</span></li>')
-    return f'<ol class="stagerow">{"".join(out)}</ol>' if out else ""
-
-
-def recent(n=6) -> str:
-    """The newest few things: commits and changed docs, newest first."""
-    out = []
-    log = subprocess.run(["git", "log", f"-{n}", "--format=%ct%x09%h %s"], cwd=ROOT, capture_output=True, text=True).stdout
-    for ln in log.splitlines():
-        t, _, s = ln.partition("\t")
-        out.append((float(t), f'commit <span class="mono">{e(s.split(" ", 1)[0])}</span> {e(s.split(" ", 1)[-1])}'))
-    files = [YAML, ROOT / "README.md", ROOT / "SPEC.md", *(p for d in (*STEPS.values(), DOCS / "reviews", DOCS / "notes") for p in d.glob("*.md"))]
-    label = {"builds": "build note", "audits": "audit", "briefs": "brief", "designs": "design", "reviews": "review", "notes": "note"}
-    for p in files:
-        if p.exists():
-            kind = label.get(p.parent.name, "")
-            href = f"/doc/{rel(p)}" if p.suffix == ".md" else "/cards"
-            out.append((p.stat().st_mtime, f'{kind + " " if kind else ""}<a href="{href}">{e(p.stem if kind else p.name)}</a> changed'))
-    out.sort(key=lambda x: -x[0])
-    return "".join(f'<li><span class="r-ago">{ago(t)}</span><span>{h}</span></li>' for t, h in out[:n])
-
-
-def view_now(name=None) -> str:
-    doc = load()
-    ws = work()
-    by_id = {d["id"]: d for d in doc["decisions"]}
-    w = current_work(ws, name)
-    items = todo_items(doc, ws)
-    if not live_sessions(ws):                        # the band shows the first actionable item: do not list it twice
-        first = next(((t, b) for t, b in items if b), None)
-        items = [x for x in items if x is not first]
-    lis = "".join(f'<li><div class="w-text">{t}</div><div class="w-btns">{b}</div></li>' for t, b in items[:5])
-    waits = f'<ol class="waits">{lis}</ol>' if lis else '<p class="hint">Nothing else waits on you.</p>'
-    others = "".join(f'<a class="wsel{" on" if x is w else ""}" href="{wurl(x)}">{e(x["title"].split(":")[0])}</a>' for x in ws) if len(ws) > 1 else ""
-    built, n = part_count(w) if w else (0, 0)
-    items_ = ""
-    if w and (sec := next((t for t, _ in stages(doc) if w["title"].startswith(t.split(":")[0].strip())), None)):
-        its = dict(stages(doc))[sec]
-        items_ = f'<details class="readme-items"><summary>README items for {e(sec)}: {sum(d for d, _ in its)} of {len(its)} closed</summary>{progress_one(doc, sec)}</details>'
-    pipeline = (f'<section class="pipe"><h2>Where the project stands</h2>{stage_row(doc, w)}'
-                + f'{flow(doc, ws, w, f" <nav class=wsels>{others}</nav>" if others else "")}</section>')
-    parts_ = (f'<section id="parts"><h2>Parts <span class="hint">{built} of {n} built</span></h2>'
-              f'<p class="hint">A part is built when the build note ticks every statement the brief sets for it. Open a part for its checklist and the audit that followed it.</p>'
-              f'{stage_list(w, by_id)}{items_}</section>') if w and n else ""
-    body = (f'<header class="vhead"><h1>Now</h1></header><div class="nowgrid"><div class="nowmain">{band(doc, ws)}{pipeline}'
-            f'<section><h2>Waits on you</h2>{waits}</section>{questions_section(w)}{parts_}'
-            f'<section><h2>Recent</h2><ul class="recent">{recent()}</ul></section></div>{side_map(doc, by_id, ws)}</div>')
-    return shell("now", "Now", body, NOW_JS + MAP_JS + BUILD_JS + QUESTIONS_JS, doc, ws)
 
 
 # ---- questions a session left for you in the build note's ## Next (the Open line), and your answers
@@ -1992,158 +1031,24 @@ def answer(build: str, question: str, text: str, kind: str = "answer") -> None:
         fh.write(f"\n## {'Ask' if kind == 'ask' else 'Answer'} {datetime.now():%Y-%m-%d %H:%M}\n\nQuestion: {question}\n\n{text}\n")
 
 
-def more_html(lines: list[str]) -> str:
-    """Detail lines as paragraphs and '- ' bullets."""
-    out, ul = [], []
-    def flush():
-        if ul:
-            out.append("<ul>" + "".join(f"<li>{md_inline(x)}</li>" for x in ul) + "</ul>")
-            ul.clear()
-    para: list[str] = []
-    for l in lines + [""]:
-        if l.startswith("- "):
-            if para:
-                out.append(f"<p>{md_inline(' '.join(para))}</p>"); para = []
-            ul.append(l[2:])
-        elif not l:
-            if para:
-                out.append(f"<p>{md_inline(' '.join(para))}</p>"); para = []
-            flush()
-        else:
-            flush()
-            para.append(l)
-    return "".join(out)
-
-
-def questions_section(w) -> str:
-    qs = open_questions(w)
-    if not qs:
-        return ""
-    T = thread(w)
-    lis, n_ask = [], 0
-    who = {"Answer": "Your answer", "Ask": "You asked", "Reply": "Reply"}
-    for i, x in enumerate(qs, 1):
-        q, ents = x["q"], T.get(x["q"], [])
-        a, asking = answer_of(ents), asks_open(ents)
-        n_ask += asking
-        more = f'<details class="q-more"><summary>More detail</summary>{more_html(x["more"])}</details>' if x["more"] else ""
-        conv = "".join(f'<div class="q-ent q-{k.lower()}"><b>{who[k]}</b> <span class="hint">{t}</span>{more_html(txt.split(chr(10)))}</div>'
-                       for k, t, txt in ents)
-        form = (f'<textarea rows="2" aria-label="Your answer or question on item {i}" placeholder="{"Change your answer, or ask about it" if a else "Your answer, or a question about it"}"></textarea>'
-                f'<span class="q-btns"><button type="button" class="btn" data-answer="{e(q)}" data-kind="answer" data-build="{e(w["build"])}">{"Change answer" if a else "Save answer"}</button>'
-                f'<button type="button" class="btn" data-answer="{e(q)}" data-kind="ask" data-build="{e(w["build"])}">Ask</button></span>')
-        form = (f'<details class="q-edit"><summary>Change your answer or ask about it</summary><div class="q-form">{form}</div></details>' if a and not asking
-                else f'<div class="q-form">{form}</div>')
-        state = "q-done" if a and not asking else "q-asking" if asking else ""
-        lis.append(f'<li class="{state}"><p class="q-text">{md_inline(q)}</p>{more}{f"<div class=q-thread>{conv}</div>" if conv else ""}'
-                   f'{"<p class=hint>Waiting for a reply.</p>" if asking else ""}{form}</li>')
-    n_open = sum(answer_of(T.get(x["q"], [])) is None for x in qs)
-    reply = (f'<p class="q-reply">{btn("revise-questions", "Answer my questions", w["brief"], True)} '
-             f'<span class="hint">{n_ask} question{"s" if n_ask != 1 else ""} of yours wait{"s" if n_ask == 1 else ""} for a reply.</span></p>'
-             if n_ask and w.get("brief") and not running("revise-questions", w["brief"]) else
-             '<p class="hint">A session is answering your questions.</p>' if n_ask and w.get("brief") else "")
-    return (f'<section id="questions"><h2>Questions from the build <span class="hint">{n_open} of {len(qs)} unanswered</span></h2>'
-            f'<p class="hint">From the Open line of the <a href="/doc/{w["build"]}">build note</a>. Save an answer and the next build session acts on it. '
-            f'Ask, and a short session replies here before you answer; it changes nothing else.</p>'
-            f'{reply}<ol class="questions">{"".join(lis)}</ol></section>')
-
-
-QUESTIONS_JS = r"""<script>
-document.querySelectorAll("[data-answer]").forEach(b => b.addEventListener("click", async () => {
-  const t = b.closest(".q-form").querySelector("textarea");
-  if (!t.value.trim()) { t.focus(); return toast(b.dataset.kind === "ask" ? "Write your question first." : "Write the answer first."); }
-  const [ok, msg] = await post("/answer", {build: b.dataset.build, question: b.dataset.answer, text: t.value, kind: b.dataset.kind});
-  if (ok) { t.value = ""; location.reload(); } else toast(msg);
-}));
-</script>"""
-
-
 # ---- Build
-
-
-def progress_one(doc, title) -> str:
-    items = dict(stages(doc)).get(title, [])
-    states = stage_states(title, items)
-    lab = {"audited": " (built, audited)", "built": " (built, not yet audited)"}
-    lis = "".join(f'<li class="{"done" if s == "closed" else s}">{e(x)}<span class="hint">{lab.get(s, "")}</span></li>' for (_, x), s in zip(items, states))
-    return f'<ul class="items">{lis}</ul><p class="hint">An item is ticked when its work closes (/spec).</p>'
 
 
 # ---- Cards
 
-def pipeline_nav(doc) -> str:
-    groups = doc.get("groups") or []
-    T = trails_cached(doc)
-    cnt = lambda g: sum(d.get("group") == g["id"] for d in doc["decisions"])
-    find = lambda g: sum(any(a.get("o") in OPEN for a in T.get(d["id"], {}).get("audit", [])) for d in doc["decisions"] if d.get("group") == g["id"])
-    def row(g, cls=""):
-        f = find(g)
-        return (f'<a class="pn-row {cls}" href="#fam-{e(g.get("prefix", ""))}" data-fam="{e(g.get("prefix", ""))}"><span class="sm-l">{e(g.get("prefix", ""))}</span>'
-                f'<span class="pn-t">{e(g["title"])}</span><span class="pn-n">{cnt(g)}' + (f'<i title="{f} card(s) with an open audit finding"></i>' if f else "") + '</span></a>')
-    across = [g for g in groups if g.get("across")]
-    joins = {g["into"]: g for g in groups if g.get("into")}
-    flow = [g for g in groups if not g.get("across") and not g.get("into")]
-    out = [row(g, "across") for g in across]
-    for i, g in enumerate(flow):
-        if (j := joins.get(g["id"])):
-            out.append(row(j, "join") + '<span class="pn-edge join"></span>')
-        out.append(row(g))
-        if i < len(flow) - 1:
-            out.append(f'<span class="pn-edge" title="{e(g.get("makes", ""))}"></span>')
-    return f'<nav class="pipenav" aria-label="Card families">{"".join(out)}</nav>'
 
+# ---- Map: the project's own picture of how its code fits together (docs/map.html), listed under Documents.
+# A project document, not a workbench one: it lives outside the workbench root.
 
-def view_cards() -> str:
-    doc = load()
-    ws = work()
-    T = trails_cached(doc)
-    cards = doc["decisions"]
-    now_ids = set()
-    if (w := current_work(ws)) and w.get("brief") and w.get("build"):
-        k = next_part((ROOT / w["build"]).read_text(encoding="utf-8"))
-        now_ids = set(part_cards((ROOT / w["brief"]).read_text(encoding="utf-8")).get(k or 0, []))
-    open_ = [d for d in cards if d.get("status", "open") in ("open", "draft")]
-    board_html, board_js = board(doc) if open_ else ("", "")
-    board_html = re.sub(r'<section id="decided">.*?</section>', "", board_html, flags=re.S)
-    def row(d):
-        i = d["id"]
-        t = T.get(i, {})
-        nf = len(t.get("audit", []))
-        no = sum(a.get("o") in OPEN for a in t.get("audit", []))
-        ps = sorted({k for _, k, _ in t.get("parts", [])})
-        choice = choice_text(d)
-        flags = " ".join(x for x in ("has-find" if nf else "", "open-find" if no else "", "in-now" if i in now_ids else "", d.get("status", "open")) if x)
-        meta = " · ".join(x for x in ((f"part {', '.join(map(str, ps))}" if ps else ""), (f"{nf} finding{'s' if nf != 1 else ''}, " + (f"{no} open" if no else "closed") if nf else "")) if x)
-        return (f'<details class="crow {flags}" id="{i}" data-row="{i}"><summary><b class="cidm">{i}</b><span class="c-t">{e(plain(d["title"]))}'
-                + (f'<span class="c-ch">{e(choice[:140])}{"…" if len(choice) > 140 else ""}</span>' if choice else "")
-                + f'</span><span class="c-meta">{meta}{" · being built" if i in now_ids else ""}</span></summary><div class="cbody" data-fill="{i}"></div></details>')
-    secs = []
-    for g in doc.get("groups") or [dict(id=None, title="Cards", prefix="")]:
-        ds = [d for d in cards if g["id"] is None or d.get("group") == g["id"]]
-        if ds:
-            secs.append(f'<section class="famsec" id="fam-{e(g.get("prefix", ""))}"><h2><span class="sm-l">{e(g.get("prefix", ""))}</span>{e(g["title"])}'
-                        f'<span class="hint">{len(ds)} cards{": gives " + e(g["makes"]) if g.get("makes") else ""}</span></h2>'
-                        f'<p class="sec-lede">{e(plain(g.get("lede", "")))}</p><div class="crows">{"".join(row(d) for d in ds)}</div></section>')
-    nd = sum(d.get("status") == "decided" for d in cards)
-    filt = ('<div class="cfilt" role="group" aria-label="Filter"><button type="button" class="btn on" data-cf="">All</button>'
-            '<button type="button" class="btn" data-cf="has-find">Has findings</button><button type="button" class="btn" data-cf="open-find">Open findings</button><button type="button" class="btn" data-cf="in-now">In the part being built</button>'
-            '<button type="button" class="btn" data-cf="open">Open</button></div>')
-    openq = (f'<section class="openq"><h2>Open questions</h2><div data-tab="decisions">{board_html}</div></section>' if open_
-             else '<p class="hint openq-none">No open questions: every card is decided.</p>')
-    body = (f'<header class="vhead"><h1>Cards</h1><span class="hint">{nd} decided, {len(open_)} open</span>{filt}</header>'
-            f'{openq}<div class="cardsgrid">{pipeline_nav(doc)}<div class="cardlist">{"".join(secs)}</div></div>')
-    return shell("cards", "Cards", body, board_js + (KATEX_JS if open_ else "") + CARDS_JS, doc, ws)
+def map_path() -> Path:
+    """Where the project's map page is (or would be): board.map in the decisions file, else docs/map.html."""
+    return (ROOT / ((board_key(YAML, "map") if YAML.exists() else None) or "docs/map.html")).resolve()
 
-
-# ---- Map: the project's own picture of how its code fits together (docs/map.html), a rail item so it is never buried
 
 def map_file() -> Path | None:
-    """The project's map page: board.map in decisions.yaml, else docs/map.html."""
-    try:
-        p = ROOT / (load()["board"].get("map") or "docs/map.html")
-    except Exception:
-        p = DOCS / "map.html"
-    return p if p.is_file() and p.is_relative_to(DOCS) else None
+    """The project's map page, when it exists inside the project."""
+    p = map_path()
+    return p if p.is_file() and p.suffix == ".html" and p.is_relative_to(ROOT) else None
 
 
 def changed_since(t: float) -> list[str]:
@@ -2153,28 +1058,11 @@ def changed_since(t: float) -> list[str]:
         fs = subprocess.run(["git", "ls-files", "-co", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True, timeout=10).stdout.split()
     except Exception:
         return []
-    skip = ("docs/", "reports/", "data/", ".workbench/")
+    skip = ("docs/", "reports/", "data/", ".workbench/", wbrel() + "/", rel(reports_dir()) + "/")
     return [f for f in fs if not f.startswith(skip) and (p := ROOT / f).is_file() and p.stat().st_mtime > t]
 
 
-def view_map() -> str:
-    doc = load()
-    ws = work()
-    p = map_file()
-    if not p:
-        body = ('<header class="vhead"><h1>Map</h1></header><p class="hint">No map yet. Ask Claude to write <code>docs/map.html</code>: '
-                'the stages, the pipelines from data to page, where each piece lives, and where the code and the record differ.</p>')
-        return shell("map", "Map", body, "", doc, ws)
-    ch = changed_since(p.stat().st_mtime)
-    fresh = (f'<span class="map-stale" title="{e(", ".join(ch[:40]))}">{len(ch)} code file{"s" if len(ch) != 1 else ""} changed since; '
-             f'ask Claude to refresh it</span>' if ch else '<span class="map-fresh">no code changed since</span>')
-    body = (f'<header class="vhead"><h1>Map</h1><span class="hint">How the project fits together. Written {ago(p.stat().st_mtime)}; {fresh}.</span>'
-            f'<a class="btn" href="/doc/{rel(p)}" target="_blank" rel="noopener">Open on its own</a></header>'
-            f'<iframe class="mapframe" src="/doc/{rel(p)}" title="Project map"></iframe>')
-    return shell("map", "Map", body, "", doc, ws)
-
-
-# ---- Library
+# ---- Documents
 
 def doc_title(p: Path) -> str:
     try:
@@ -2199,389 +1087,11 @@ def first_sentence(p: Path) -> str:
     return ""
 
 
-def audit_word(w) -> str:
-    """An audit file's state in a few words, for the Library."""
-    ss = [audit_stats(d) for d in audit_data(w).values()]
-    if not ss:
-        return "no audit yet"
-    op = sum(s["o"]["tofix"] for s in ss)
-    return ("waits for your picks" if any(s["o"]["waiting"] for s in ss) else f"{op} to fix" if op else "all picked fixes closed")
-
-
-def view_library() -> str:
-    doc = load()
-    ws = work()
-    st = {}
-    for w in ws:
-        for k in ("design", "brief", "build", "audit"):
-            if w.get(k):
-                st[w[k]] = {"design": "briefed" if w["brief"] else "", "brief": "approved" if w["approved"] else "to approve",
-                            "build": "built" if part_count(w)[0] == part_count(w)[1] else f"{part_count(w)[0]}/{part_count(w)[1]} parts",
-                            "audit": audit_word(w)}[k]
-    ex = explains(doc)
-    def chips(p: Path) -> str:
-        ids = ex.get(p.name, [])
-        return f'<span class="l-cards">explains {" ".join(f"<a class={chr(34)}chip{chr(34)} href={chr(34)}/cards?c={i}{chr(34)}>{i}</a>" for i in ids)}</span>' if ids else ""
-    def line(p: Path, note=False):
-        r = rel(p)
-        s = st.get(r, "")
-        extra = (chips(p) + (f'<span class="l-1">{e(first_sentence(p))}</span>' if p.suffix == ".md" else "")) if note else ""
-        name = f"{p.name}: {doc_title(p)}" if p.parent == ROOT else doc_title(p)
-        view = next((f'<a class="l-view" href="{audits_url(w)}">findings and fixes</a>' for w in ws if w.get("audit") == r), "")
-        return (f'<li><a href="/doc/{r}" title="{e(r)}">{e(name)}</a>{f"<span class=lst>{s}</span>" if s else ""}{view}'
-                f'<span class="r-ago">{ago(p.stat().st_mtime)}</span>{extra}</li>')
-    md = lambda d: sorted((DOCS / d).glob("*.md"), key=lambda p: -p.stat().st_mtime) if (DOCS / d).exists() else []
-    groups = [("Decide", [p for p in sorted(DOCS.glob("*.md"))], "the decisions and what they rest on; the cards themselves are in Cards"),
-              ("Design", md("designs"), "the software plan for decided cards"),
-              ("Brief", md("briefs"), "what a build does, part by part; you approve it"),
-              ("Build", md("builds"), "the build notes: ticks, status, what changed"),
-              ("Audit", md("audits"), "independent checks against brief and design"),
-              ("Reviews", md("reviews"), ""),
-              ("Spec", [p for p in (ROOT / "SPEC.md", ROOT / "README.md", ROOT / "CLAUDE.md") if p.exists()], "what the project is and how to work in it")]
-    out = []
-    for title, ps, lede in groups:
-        if ps:
-            out.append(f'<section class="libsec"><h2>{title}</h2>{f"<p class=sec-lede>{lede}</p>" if lede else ""}<ul class="lib">{"".join(line(p) for p in ps)}</ul></section>')
-    notes = sorted([*(DOCS / "notes").glob("*.md"), *(DOCS / "notes").glob("*.html")], key=lambda p: -p.stat().st_mtime) if (DOCS / "notes").exists() else []
-    if notes:
-        out.append(f'<section class="libsec"><h2>Explainers and notes</h2><p class="sec-lede">research pages, with the cards each one explains</p><ul class="lib notes">{"".join(line(p, True) for p in notes)}</ul></section>')
-    pages = sorted((ROOT / "reports").glob("*.html"), key=lambda p: -p.stat().st_mtime)
-    if pages:
-        lis = "".join(f'<li><a href="/{p.name}">{e(p.stem.replace("_", " "))}</a><span class="r-ago">{ago(p.stat().st_mtime)}</span>{chips(p)}</li>' for p in pages)
-        out.append(f'<section class="libsec"><h2>Pages</h2><p class="sec-lede">the project\'s built HTML pages</p><ul class="lib">{lis}</ul></section>')
-    body = f'<header class="vhead"><h1>Library</h1>{housekeeping(doc)}</header><div class="libgrid">{"".join(out)}</div>'
-    return shell("library", "Library", body, "", doc, ws)
-
-
 # ---- /doc/ pages: the spine strip
 
-def spine(path: Path, ws, by_id) -> str:
-    r = rel(path)
-    keys = ("design", "brief", "build", "audit", "thread", "audit_thread")
-    w = next((w for w in ws if r in {w.get(k) for k in keys}), None)
-    if not w:
-        kind = path.parent.name if path.parent != ROOT else ""
-        return f'<nav class="spine"><a href="/library">Library</a><span class="sp-sep">›</span><span>{e(r)}</span></nav>'
-    me = next(k for k in keys if w.get(k) == r)
-    names = {"design": "design", "brief": "brief", "build": "build note", "audit": "audit", "thread": "comments", "audit_thread": "audit comments"}
-    files = "".join((f'<b>{names[k]}</b>' if k == me else f'<a href="/doc/{w[k]}">{names[k]}</a>') for k in keys[:4] if w.get(k))
-    built, n = part_count(w)
-    ps = "".join(f'<a class="sp-part{" done" if k <= built else ""}" href="{wurl(w, f"part-{k}")}">{k}</a>' for k in range(1, n + 1))
-    cards = "".join(f'<a class="cid sp-c" href="/cards?c={i}" data-card="{i}" title="{e(plain(by_id[i]["title"]))}">{i}</a>' for i in w["ids"] if i in by_id)
-    ad = audit_data(w)
-    finds = ""
-    if ad:
-        k = max(ad)
-        finds = "".join(f'<a class="sp-f {f["sev"]} o-{f["o"]}" href="{audits_url(w, "a" + str(k) + "-" + f["label"])}" title="{OUTCOME[f["o"]]}">{f["label"]}</a>' for f in ad[k]["fs"])
-    status = {"brief": "approved" if w["approved"] else "waits for approval", "build": f"{built} of {n} parts built"}.get(me, "")
-    return (f'<nav class="spine" aria-label="Where this file sits"><div class="sp-1"><a href="{wurl(w)}">{e(w["title"])}</a>'
-            f'<span class="sp-files">{files}</span>{f"<span class=sp-st>{status}</span>" if status else ""}</div>'
-            f'<div class="sp-2">{f"<span class=sp-l>parts</span>{ps}" if ps else ""}'
-            + (f'<span class="sp-l">cards</span><span class="sp-cards">{cards}</span>' if cards else "")
-            + (f'<a class="sp-l" href="{audits_url(w)}">latest audit</a>{finds}' if finds else "") + '</div></nav>')
 
 # ---------------------------------------------------------------- pages and scripts
 
-FONTS = ('<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Schibsted+Grotesk:wght@400;500;600;700&display=swap">'
-         '<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">')
-
-
-def page(title, body, scripts=""):
-    css = (HERE / "style.css").read_text(encoding="utf-8")
-    extra = load()["board"].get("css")                  # optional: the project's CSS for its inline SVG figures
-    if extra and (ROOT / extra).is_file():
-        css += (ROOT / extra).read_text(encoding="utf-8")
-    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">'
-            f'<title>{e(title)}</title>{FONTS}<style>{css}</style></head><body>{body}{scripts}</body></html>')
-
-
-def panel_js(doc) -> str:
-    """The card panel: click any card id on the page and its trail opens on the right; the page stays put."""
-    data = json.dumps({k: v for k, v in trails_cached(doc).items() if not k.startswith("_")}).replace("</", "<\\/")
-    return f"<aside id=\"cardpanel\" hidden aria-label=\"Card\"></aside><script>const TRAILS = {data};\n{PANEL_JS}</script>"
-
-
-PANEL_JS = r"""
-(() => {
-const P = document.getElementById("cardpanel"), esc = s => String(s ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;");
-const sec = (h, body) => body ? '<section><h4>' + h + '</h4>' + body + '</section>' : "";
-const link = id => TRAILS[id] ? '<a class="cid" href="/cards?c=' + id + '" data-card="' + id + '">' + id + '</a> <span class="pt-t">' + esc(TRAILS[id].title) + '</span>' : esc(id);
-const stem = p => p.split("/").pop().replace(/\.md$/, "");
-let katexP = null;
-const katexLoad = () => katexP || (katexP = new Promise(ok => {
-  const cdn = "https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/";
-  if (!document.querySelector('link[href*="katex"]')) document.head.insertAdjacentHTML("beforeend", '<link rel="stylesheet" href="' + cdn + 'katex.min.css">');
-  if (document.querySelector('script[src*="auto-render"]')) { addEventListener("load", ok, {once: true}); return; }
-  const add = src => new Promise(r => { const s = document.createElement("script"); s.src = src; s.onload = r; document.head.appendChild(s); });
-  add(cdn + "katex.min.js").then(() => add(cdn + "contrib/auto-render.min.js")).then(ok);
-}));
-const math = el => { if (self.renderMathInElement) renderMathInElement(el, {delimiters: [{left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false}); else katexLoad().then(() => self.renderMathInElement && math(el)); };
-function render(id) {
-  const t = TRAILS[id]; if (!t) return "";
-  const code = t.code.map(([f, s]) => '<li><code>' + esc(f) + '</code> ' + s.map(x => '<span class="sym">' + esc(x) + '</span>').filter(x => !x.includes(">module<")).join(" ") + '</li>').join("");
-  const tests = t.tests.map(f => '<li><code>' + esc(f) + '</code></li>').join("");
-  const parts = t.parts.map(([w, k, s]) => '<li>' + esc(w.split(":")[0]) + ', part ' + k + ' <span class="pst ' + (s.startsWith("done") ? "ok" : "") + '">' + esc(s) + '</span></li>').join("");
-  const aud = t.audit.map(a => '<li class="sev-' + a.sev + ' o-' + a.o + '"><a href="/audits?w=' + encodeURIComponent(stem(a.audit)) + '#a' + a.part + '-' + esc(a.label) + '"><b>' + esc(a.label) + '</b></a> ' + esc(a.summary) +
-    ' <span class="hint">(after part ' + a.part + (a.how !== "named" ? ", " + esc(a.how) : "") + ')</span> <span class="po">' + esc(({waiting: "waits for your pick", tofix: "to fix", fixed: "fixed", deferred: "deferred" + (a.defer ? " to " + a.defer : ""), skipped: "not picked"})[a.o] || "") + '</span></li>').join("");
-  const later = t.later.map(([d, x]) => '<li class="' + (d ? "done" : "") + '">' + esc(x) + '</li>').join("");
-  const dep = t.depends.map(x => '<li>' + link(x) + '</li>').join(""), by = t.by.map(x => '<li>' + link(x) + '</li>').join("");
-  const findings = sec("Audit findings", aud && '<ul class="aud">' + aud + '</ul>');
-  const ckey = (t.choice || "").split(/[:,]/)[0].trim();
-  const opts = (t.options || []).map(([k, l, w]) => '<li class="' + (k === ckey ? "chosen" : "") + '"><b>' + esc(k) + '.</b> ' + esc(l) + (w ? ' <span class="psub">' + esc(w) + '</span>' : "") + (k === ckey ? ' <span class="po">chosen</span>' : "") + '</li>').join("");
-  return (t.question ? '<p class="pq">' + esc(t.question) + '</p>' : "") + (t.why ? '<p class="pwhy">' + esc(t.why) + '</p>' : "") +
-    (t.choice ? '<p class="pchoice"><b>Choice.</b> ' + esc(t.choice) + (t.rec_why && ckey && ckey === t.rec ? ' <span class="psub">' + esc(t.rec_why) + '</span>' : "") + '</p>' : "") +
-    (opts ? '<details class="popts"><summary>The options</summary><ul>' + opts + '</ul></details>' : "") +
-    ((t.explain || []).length ? '<p class="explain">' + t.explain.map(([x, u]) => '<a class="btn" href="' + esc(u) + '">Read the explainer: ' + esc(x) + '</a>').join("") + '</p>' : "") +
-    findings + sec("Built in", code && '<ul>' + code + '</ul>') + sec("Tested by", tests && '<ul>' + tests + '</ul>') +
-    sec("Part", parts && '<ul>' + parts + '</ul>') + sec("Revisit", later && '<ul class="later">' + later + '</ul>') +
-    sec("Depends on", dep && '<ul>' + dep + '</ul>') + sec("Built on by", by && '<ul>' + by + '</ul>') +
-    (!code && !tests && t.status === "decided" ? '<p class="hint">No code cites this card yet.</p>' : "");
-}
-function fillRow(row) {
-  const b = row.querySelector(".cbody"); if (!b || b.dataset.done) return;
-  b.innerHTML = render(row.dataset.row); b.dataset.done = "1"; math(b);
-}
-const url = id => { const u = new URL(location.href); if (id) u.searchParams.set("c", id); else u.searchParams.delete("c"); u.searchParams.delete("card"); u.hash = ""; return u; };
-function show(id, push) {
-  const row = document.querySelector('.crow[data-row="' + id + '"]');
-  if (row) {
-    row.hidden = false; row.closest("section").hidden = false; row.open = true; fillRow(row);
-    row.scrollIntoView({block: "start"}); row.classList.add("flash"); setTimeout(() => row.classList.remove("flash"), 1600);
-    if (push) history.pushState({c: id}, "", url(id));
-    return true;
-  }
-  const t = TRAILS[id]; if (!t) return false;
-  P.innerHTML = '<header><span class="pid">' + id + '</span><span class="pstat ' + esc(t.status) + '">' + esc(t.status) + '</span>' +
-    '<button type="button" class="pclose" aria-label="Close">×</button></header><h3>' + esc(t.title) + '</h3>' + render(id) +
-    '<p class="pfoot"><a href="/cards?c=' + id + '">Open in Cards</a></p>';
-  const swap = !P.hidden;
-  P.hidden = false; P.scrollTop = 0; document.body.classList.add("panel-open"); math(P);
-  P.querySelector(".pclose").onclick = close;
-  if (push) history[swap ? "replaceState" : "pushState"]({c: id}, "", url(id));
-  return true;
-}
-function hide() { P.hidden = true; document.body.classList.remove("panel-open"); }
-function close() {
-  if (P.hidden) return;
-  if (history.state && history.state.c) history.back(); else { hide(); history.replaceState(null, "", url(null)); }
-}
-addEventListener("popstate", () => { const c = new URLSearchParams(location.search).get("c"); if (c) show(c, false); else hide(); });
-document.addEventListener("click", ev => {
-  if (ev.target.closest(".pfoot a")) return;
-  const a = ev.target.closest("a.cid,[data-card]"); if (!a || ev.metaKey || ev.ctrlKey || a.classList.contains("demo")) return;
-  const id = a.dataset.card || new URL(a.href, location.href).searchParams.get("c");
-  if (id && show(id, true)) ev.preventDefault();
-}, true);
-addEventListener("keydown", ev => { if (ev.key === "Escape") { if (!P.hidden) close(); const d = document.getElementById("drawer"); if (d && !d.hidden) d.hidden = true; } });
-const q = new URLSearchParams(location.search); const c0 = q.get("c") || q.get("card"); if (c0) requestAnimationFrame(() => show(c0, false));
-self.openCard = id => show(id, true); self.fillRow = fillRow;
-})();
-"""
-
-COMMON_JS = r"""<script>
-const toast = m => { const t = document.getElementById("toast"); t.textContent = m; t.classList.add("on"); setTimeout(() => t.classList.remove("on"), 7000); };
-const post = async (url, body) => { const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(body)}); return [r.ok, await r.text()]; };
-document.querySelectorAll("[data-launch]").forEach(b => b.addEventListener("click", async () => {
-  const a = b.dataset.launch, inp = document.getElementById("arg-" + a), arg = b.dataset.arg || (inp ? inp.value.trim() : "");
-  if ((a === "scope" || a === "research") && !arg) { if (inp) inp.focus(); toast(a === "scope" ? "Type the area to scope first." : "Type the card ids first."); return; }
-  const [ok, msg] = await post("/launch", {action: a, arg}); toast(ok ? msg : "Could not launch: " + msg);
-}));
-document.querySelectorAll("[data-approve]").forEach(b => b.addEventListener("click", async () => {
-  if (!confirm("Approve this brief? A build session can then start from it.")) return;
-  const [ok, msg] = await post("/approve", {path: b.dataset.approve}); toast(ok ? "Approved." : msg);
-}));
-let key, stale = false;
-const busy = () => document.querySelector("dialog[open]") || /^(TEXTAREA|INPUT|SELECT)$/.test((document.activeElement || {}).tagName || "");
-if (!document.getElementById("doc")) setInterval(async () => {
-  try { const k = await (await fetch("/state", {cache: "no-store"})).text(); if (key && k !== key) stale = true; key = k; } catch (e) {}
-  if (stale && !busy()) { sessionStorage.setItem("wb-y:" + location.pathname, scrollY); saveOpen(); location.reload(); }
-}, 2000);
-const ago = s => s == null ? "" : s < 60 ? s + "s ago" : Math.round(s / 60) + " min ago";
-async function live() {
-  for (const el of document.querySelectorAll(".live")) {
-    try {
-      const d = await (await fetch("/pulse?b=" + encodeURIComponent(el.dataset.brief) + "&a=" + el.dataset.action, {cache: "no-store"})).json();
-      const w = el.querySelector(".l-what");
-      w.textContent = d.said ? d.said : d.what ? d.what.split(": ").slice(1).join(": ").slice(0, 70) : "waiting for its first step";
-
-      el.querySelector(".l-bar i").style.width = (d.total ? 100 * d.done / d.total : 0) + "%";
-      el.querySelector(".l-n").textContent = d.total ? d.title.split(":")[0] + ": " + d.done + "/" + d.total + " ticked" : d.title;
-      el.querySelector(".l-last").textContent = d.line;
-      el.classList.toggle("active", d.since != null && d.since < 60);
-      el.classList.toggle("idle", d.since != null && d.since > 300);
-      el.dataset.due = Date.now() + d.next_in * 1000; tick();
-    } catch (e) { el.querySelector(".l-last").textContent = "dashboard cannot reach its server"; }
-  }
-}
-function tick() {
-  const now = Date.now();
-  for (const el of document.querySelectorAll(".live")) {
-    const s = Math.round((+el.dataset.due - now) / 1000), n = el.querySelector(".l-next");
-    if (isNaN(s)) continue;
-    n.textContent = s > 0 ? "note update due in " + Math.floor(s / 60) + ":" + String(s % 60).padStart(2, "0") : "note update due at its next step";
-  }
-}
-live(); setInterval(live, 3000); setInterval(tick, 1000);
-// an automatic reload (a session wrote a file) keeps which parts, audits and findings you had open
-const dkey = d => d.id || (d.classList.contains("ffull") && d.closest("li[id]") ? "ff:" + d.closest("li[id]").id : "");
-function saveOpen() {
-  const s = {}; document.querySelectorAll("details").forEach(d => { const k = dkey(d); if (k) s[k] = d.open; });
-  sessionStorage.setItem("wb-open:" + location.pathname, JSON.stringify(s));
-}
-{ const s = JSON.parse(sessionStorage.getItem("wb-open:" + location.pathname) || "null");
-  if (s) { document.querySelectorAll("details").forEach(d => { const k = dkey(d); if (k in s) d.open = s[k]; }); sessionStorage.removeItem("wb-open:" + location.pathname); } }
-const yk = "wb-y:" + location.pathname;
-if (sessionStorage.getItem(yk)) { scrollTo(0, +sessionStorage.getItem(yk)); sessionStorage.removeItem(yk); }
-</script>"""
-
-NOW_JS = r"""<script>
-// old links: /#decisions is now /cards, /#P2 opens the card
-// a hash naming something on this page (a finding H1, a part) stays here
-const _oldHash = () => { if (!location.hash) return; const h = decodeURIComponent(location.hash.slice(1));
-  if (document.getElementById(h)) return;
-  if (h === "decisions") location.replace("/cards"); else if (/^[A-Z]\d{1,2}$/.test(h)) location.replace("/cards?c=" + h); };
-document.readyState === "loading" ? addEventListener("DOMContentLoaded", _oldHash) : _oldHash();
-</script>"""
-
-BUILD_JS = r"""<script>
-(() => {
-  const go = () => {
-    const h = decodeURIComponent(location.hash.slice(1)); if (!h) return;
-    const el = document.getElementById(h); if (!el) return;
-    const li = el.closest("li.f");
-    for (let p = el; p; p = p.parentElement) if (p.tagName === "DETAILS") p.open = true;
-    if (li) { const d = li.querySelector("details.ffull"); if (d) d.open = true; li.classList.add("flash"); setTimeout(() => li.classList.remove("flash"), 1600); }
-    requestAnimationFrame(() => (li || el).scrollIntoView({block: li ? "center" : "start"}));
-  };
-  addEventListener("hashchange", go); go();
-})();
-</script>"""
-
-KATEX_LIB = r"""<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>"""
-
-CARDS_JS = KATEX_LIB + r"""<script>
-(() => {
-  document.querySelectorAll(".crow").forEach(r => r.addEventListener("toggle", () => {
-    if (!r.open) return; self.fillRow(r);
-    const u = new URL(location.href); u.searchParams.set("c", r.dataset.row); u.hash = ""; history.replaceState({c: r.dataset.row}, "", u);
-  }));
-  document.querySelectorAll("[data-cf]").forEach(b => b.addEventListener("click", () => {
-    document.querySelectorAll("[data-cf]").forEach(x => x.classList.toggle("on", x === b));
-    const f = b.dataset.cf;
-    document.querySelectorAll(".famsec").forEach(s => {
-      let any = false;
-      s.querySelectorAll(".crow").forEach(r => { const ok = !f || r.classList.contains(f); r.hidden = !ok; any = any || ok; });
-      s.hidden = !any;
-    });
-  }));
-  const rows = [...document.querySelectorAll(".pn-row")];
-  const io = new IntersectionObserver(es => es.forEach(en => { if (en.isIntersecting) {
-    const f = en.target.id.slice(4); rows.forEach(r => r.classList.toggle("on", r.dataset.fam === f)); } }), {rootMargin: "-20% 0px -70% 0px"});
-  document.querySelectorAll(".famsec").forEach(s => io.observe(s));
-})();
-</script>"""
-
-KATEX_JS = r"""<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
-  onload="renderMathInElement(document.querySelector('[data-tab=decisions]'), {delimiters: [{left: '\\[', right: '\\]', display: true}, {left: '\\(', right: '\\)', display: false}], throwOnError: false})"></script>"""
-
-DOC_JS = r"""<script src="https://cdn.jsdelivr.net/npm/marked@14/marked.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"></script>
-<script>
-const raw = document.getElementById("src").textContent, keep = [];
-// keep TeX away from markdown: $$..$$, \[..\], \(..\), $..$ (no space just inside the dollars, so prices stay text)
-const prot = raw.replace(/\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|\\\([\s\S]+?\\\)|\$(?=\S)[^$\n]+?(?<=\S)\$/g, m => "@@TEX" + (keep.push(m) - 1) + "@@");
-const el = document.getElementById("doc");
-el.innerHTML = marked.parse(prot).replace(/@@TEX(\d+)@@/g, (_, i) => keep[+i].replace(/&/g, "&amp;").replace(/</g, "&lt;"));
-const h1 = el.querySelector("h1"); if (h1) document.title = h1.textContent;
-renderMathInElement(el, {delimiters: [{left: "$$", right: "$$", display: true}, {left: "\\[", right: "\\]", display: true},
-  {left: "\\(", right: "\\)", display: false}, {left: "$", right: "$", display: false}], throwOnError: false});
-// card ids link to the board; long pages get a table of contents; mermaid blocks become diagrams
-const known = new Set(CARD_IDS), walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {acceptNode: n =>
-  n.parentElement.closest("code,pre,a,h1,.katex") ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT});
-const texts = []; while (walk.nextNode()) texts.push(walk.currentNode);
-for (const n of texts) {
-  if (!/\b[A-Z]\d{1,2}\b/.test(n.data)) continue;
-  const span = document.createElement("span");
-  span.innerHTML = n.data.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/(?<![§\w.])([A-Z]\d{1,2})\b/g, (m, id) => known.has(id) ? '<a class="cid" href="/cards?c=' + id + '" data-card="' + id + '">' + id + "</a>" : m);
-  n.replaceWith(...span.childNodes);
-}
-const h2s = [...el.querySelectorAll("h2")];
-if (h2s.length >= 4) {
-  const nav = document.createElement("nav"); nav.className = "toc"; nav.innerHTML = "<b>On this page</b>";
-  h2s.forEach((h, i) => { h.id ||= "s" + i; const a = document.createElement("a"); a.href = "#" + h.id; a.textContent = h.textContent; nav.append(a); });
-  (h1 || el.firstChild).after(nav);
-}
-// a build note: each part or fixes section whose Status says done starts folded; the open one and ## Next stay open
-if (typeof FOLD !== "undefined" && FOLD) {
-  for (const h of [...el.querySelectorAll("h2")]) {
-    if (!/^(Part|Fixes)\b/.test(h.textContent)) continue;
-    const sib = []; let n = h.nextSibling;
-    while (n && !(n.nodeType === 1 && (n.tagName === "H2" || n.tagName === "DETAILS"))) { sib.push(n); n = n.nextSibling; }
-    const st = sib.find(x => x.nodeType === 1 && /^Status:/.test(x.textContent.trim()));
-    const boxes = sib.flatMap(x => x.nodeType === 1 ? [...x.querySelectorAll("input[type=checkbox]")] : []);
-    const done = st ? /^Status:\s*done/i.test(st.textContent.trim()) : boxes.length > 0 && boxes.every(b => b.checked);
-    const d = document.createElement("details"), s = document.createElement("summary");
-    d.className = "fold"; d.open = !done; h.before(d); s.append(h);
-    if (st || done) { const b = document.createElement("span"); b.className = "fold-st"; b.textContent = !st ? "done" : st.textContent.trim().replace(/^Status:\s*/, "").split(/\.\s|;/)[0]; s.append(b); }
-    d.append(s, ...sib);
-  }
-  const openHash = () => { const t = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1))); const d = t && t.closest("details.fold"); if (d) { d.open = true; t.scrollIntoView(); } };
-  addEventListener("hashchange", openHash); openHash();
-}
-const mm = el.querySelectorAll("pre code.language-mermaid");
-if (mm.length) import("https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs").then(({default: m}) => {
-  mm.forEach(c => { const d = document.createElement("div"); d.className = "mermaid"; d.textContent = c.textContent; c.parentElement.replaceWith(d); });
-  m.initialize({startOnLoad: false, theme: matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "neutral"}); m.run();
-});
-el.querySelectorAll("a[href]").forEach(a => { const h = a.getAttribute("href"); if (/\.md(#.*)?$/.test(h) && !/^[a-z]+:/.test(h)) a.href = new URL(h, location.href).pathname; });
-let t; setInterval(async () => { try { const m = (await fetch(location.pathname, {method: "HEAD", cache: "no-store"})).headers.get("Last-Modified"); if (t && m !== t) location.reload(); t = m; } catch (e) {} }, 1500);
-</script>"""
-
-
-def doc_page(path: Path) -> str:
-    src = path.read_text(encoding="utf-8").replace("</script", "<\\/script")
-    ids = json.dumps([d["id"] for d in load()["decisions"]])
-    doc, ws = load(), work()
-    by_id = {d["id"]: d for d in doc["decisions"]}
-    body = (f'{spine(path, ws, by_id)}<p class="doc-upd hint">{e(rel(path))} · updated {ago(path.stat().st_mtime)}</p>'
-            f'<article class="doc" id="doc"></article>{comment_box(path)}<script id="src" type="text/plain">{src}</script><script>const CARD_IDS = {ids}; const FOLD = {"true" if path.parent == STEPS["builds"] else "false"};</script>')
-    return shell("library", path.name, body, DOC_JS, doc, ws)
-
-
-def comment_box(path: Path) -> str:
-    """Under a brief: ask a question or ask for a change. Saved to the brief's thread in .workbench/comments/; "Save and get
-    an answer" also opens a session (/workbench:revise) that replies in the thread and edits the brief."""
-    audit = path.parent.resolve() == STEPS["audits"].resolve()
-    if not audit and path.parent.resolve() != STEPS["briefs"].resolve():
-        return ""
-    brief, kind = (STEPS["briefs"] / path.name, "audit") if audit else (path, "")
-    f, st = comments_file(brief, kind), comment_state(brief, kind)
-    thread = (f'<a href="/doc/{rel(f)}">Earlier comments and replies</a>'
-              + (" (one waits for an answer)" if st == "open" else "")) if f.exists() else "No comments yet."
-    return f"""<section class="comment-box" id="comment"><h2>Comment or ask</h2>
-<p class="hint">{"Which findings to fix or accept, a question, or a disagreement with a finding." if audit else "A question about the brief, or a change you want."} {thread}</p>
-<textarea id="c-text" rows="6" placeholder="{"Fix the medium ones and the second low one; accept the first low one as a deviation; skip the rest. Or ask why a finding matters." if audit else "A question (why is this fixed?) or a change (split part 4 into two sessions)."}"></textarea>
-<p><button type="button" class="btn primary" id="c-answer">Save and get an answer</button> <button type="button" class="btn" id="c-save">Save only</button></p>
-<div id="toast" role="status"></div></section>
-<script>(() => {{
-  const t = document.getElementById("c-text"), path = {json.dumps(rel(path))};
-  const toast = (m) => {{ const x = document.getElementById("toast"); x.textContent = m; x.classList.add("on"); setTimeout(() => x.classList.remove("on"), 7000); }};
-  const post = async (u, b) => {{ const r = await fetch(u, {{method: "POST", headers: {{"Content-Type": "application/json"}}, body: JSON.stringify(b)}}); return [r.ok, await r.text()]; }};
-  const save = async (answer) => {{
-    if (!t.value.trim()) {{ t.focus(); return toast("Write the comment first."); }}
-    let [ok, msg] = await post("/comment", {{path, text: t.value}});
-    if (!ok) return toast(msg);
-    t.value = "";
-    if (!answer) return toast("Saved. Answer comments on the dashboard when you are done.");
-    [ok, msg] = await post("/launch", {{action: {json.dumps("revise-audit" if audit else "revise")}, arg: {json.dumps(rel(brief))}}});
-    toast(ok ? msg : "Saved, but could not launch: " + msg);
-  }};
-  document.getElementById("c-answer").addEventListener("click", () => save(true));
-  document.getElementById("c-save").addEventListener("click", () => save(false));
-}})()</script>"""
 
 # ---------------------------------------------------------------- actions
 
@@ -2620,10 +1130,19 @@ def tidy_state() -> list[str]:
 
 def launch(action: str, arg: str) -> str:
     """Open a terminal running claude with this step's prompt. Without a known terminal, return the command to paste."""
+    resume = None
+    if action == "resume":                          # arg is "<action>:<brief>": reopen the newest session of that action on that brief
+        action, _, arg = arg.partition(":")
+        sf = STATE / "sessions" / f"{action}--{Path(arg).name}"
+        if action not in ACTIONS or not is_brief(arg) or not sf.exists():
+            raise ValueError("no session to resume")
+        if alive(action, arg):
+            raise ValueError("that session is still open in a terminal")
+        resume = sf.read_text().strip()
     if action not in PROMPTS or not SAFE_ARG.fullmatch(arg):
         raise ValueError("unknown action, or characters not allowed in the text")
     if action in ACTIONS and not is_brief(arg):
-        raise ValueError("not a brief in docs/briefs")
+        raise ValueError(f"not a brief in {rel(STEPS['briefs'])}")
     if action in ("scope", "research") and not arg:
         raise ValueError("needs an area or card ids")
     if action in ("build", "fix") and (t := running("build", arg) or running("fix", arg)):
@@ -2643,23 +1162,39 @@ def launch(action: str, arg: str) -> str:
     tidy_state()
     script = STATE / f"launch-{action}-{datetime.now():%Y%m%d-%H%M%S}.sh"   # one per launch: two quick clicks never share one
     # A session on a brief leaves a marker while claude runs, so the dashboard shows it instead of a Start button.
-    mark = shlex.quote(str(STATE / "running" / f"{action}--{Path(arg).name}")) if action in ACTIONS else ""
+    name = Path(arg).name
+    mark = shlex.quote(str(STATE / "running" / f"{action}--{name}")) if action in ACTIONS else ""
     pre = f'mkdir -p "$(dirname {mark})"; echo "$$ $(date +%H:%M)" > {mark}\n' if mark else ""
-    if action in ("build", "fix"):                  # the hook that records each step and asks for the note when it goes stale
+    if mark:
+        # Three things per session on a brief: the session id (kept after the terminal closes, so the Now list can offer
+        # "Reopen the session": claude --resume <id>), an idle file (written by the Stop hook when the session has finished
+        # its turn, removed by the next prompt or tool call: the board shows "working" only without it), and the hooks.
+        idle = shlex.quote(str(STATE / "idle" / f"{action}--{name}"))
+        sess = shlex.quote(str(STATE / "sessions" / f"{action}--{name}"))
+        pre += f'export WORKBENCH_IDLE={idle}\nrm -f {idle}\n'
         pulse_py = f"python3 {shlex.quote(str(HERE / 'build_pulse.py'))}"
-        hook = {"hooks": {"PostToolUse": [{"matcher": "*", "hooks": [{"type": "command", "command": pulse_py, "timeout": 10}]}],
-                          "Stop": [{"hooks": [{"type": "command", "command": pulse_py + " --stop", "timeout": 10}]}]}}
-        script.with_suffix(".json").write_text(json.dumps(hook), encoding="utf-8")
-        name = Path(arg).name
-        pre += (f"export WORKBENCH_NOTE={shlex.quote(str(STEPS['builds'] / name))}\n"
-                f"export WORKBENCH_PULSE={shlex.quote(str(STATE / 'pulse' / (name + '.json')))}\n")
+        hooks = {"UserPromptSubmit": [{"hooks": [{"type": "command", "command": pulse_py + " --busy", "timeout": 10}]}],
+                 "Stop": [{"hooks": [{"type": "command", "command": pulse_py + " --idle", "timeout": 10}]}]}
+        if action in ("build", "fix"):              # the hook that records each step and asks for the note when it goes stale
+            hooks["PostToolUse"] = [{"matcher": "*", "hooks": [{"type": "command", "command": pulse_py, "timeout": 10}]}]
+            hooks["Stop"][0]["hooks"].append({"type": "command", "command": pulse_py + " --stop", "timeout": 10})
+            pre += (f"export WORKBENCH_NOTE={shlex.quote(str(STEPS['builds'] / name))}\n"
+                    f"export WORKBENCH_PULSE={shlex.quote(str(STATE / 'pulse' / (name + '.json')))}\n")
+        script.with_suffix(".json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
+        pre += ('startsid() { sid=$(python3 -c "import uuid; print(uuid.uuid4())"); '
+                f'mkdir -p "$(dirname {sess})"; echo "$sid" > {sess}; }}\n')
+        if resume:                                  # reopen: the same session, no prompt, no relaunch chain
+            cmd = f"claude --resume {shlex.quote(resume)}"
+        else:
+            cmd = cmd.replace("claude ", 'claude --session-id "$sid" ', 1)
         cmd = cmd.replace("claude ", f"claude --settings {shlex.quote(str(script.with_suffix('.json')))} ", 1)
-        if action == "build":                       # build_pulse.py's Stop hook flags a relaunch: a fresh session
+        cmd = ("" if resume else "startsid\n") + cmd
+        if action == "build" and not resume:        # build_pulse.py's Stop hook flags a relaunch: a fresh session
             flag = shlex.quote(str(STATE / "relaunch" / name))
             pre += f"export WORKBENCH_RELAUNCH={flag}\n"
             # the flag holds the next session's prompt (the same part after a handoff, the next part after a finished one)
-            run = cmd.replace(shlex.quote(prompt), '"$prompt"')
-            cmd = (f"prompt={shlex.quote(prompt)}\nfor n in $(seq 1 12); do\n  rm -f {flag}\n"
+            run = cmd.replace(shlex.quote(prompt), '"$prompt"').replace("startsid\n", "")
+            cmd = (f"prompt={shlex.quote(prompt)}\nfor n in $(seq 1 12); do\n  rm -f {flag}\n  startsid\n"
                    f"  {run}\n  [ -s {flag} ] || break\n  prompt=$(cat {flag})\n"
                    f"  echo; echo \"Handoff ($n): a fresh session starts: $prompt\"; sleep 3\ndone\nrm -f {flag}")
     post = f"rm -f {mark}\n" if mark else ""
@@ -2673,7 +1208,7 @@ def launch(action: str, arg: str) -> str:
     elif (term := shutil.which("x-terminal-emulator") or shutil.which("gnome-terminal")):
         subprocess.Popen([term, "--", "bash", "-l", str(script)])
     else:
-        return f"No terminal found. Run: {cmd}"
+        return f"No terminal found. Run: bash {script}"
     return f"Opened a terminal: {prompt or 'claude'}"
 
 
@@ -2689,7 +1224,7 @@ def comment(path: str, text: str) -> None:
     if kind:
         path = f"{rel(STEPS['briefs'])}/{Path(path).name}"
     if not is_brief(path):
-        raise ValueError("not a brief in docs/briefs")
+        raise ValueError(f"not a brief in {rel(STEPS['briefs'])}")
     if not text or len(text) > 20000:
         raise ValueError("empty comment" if not text else "comment too long")
     p = (ROOT / path).resolve()
@@ -2704,7 +1239,7 @@ def comment(path: str, text: str) -> None:
 
 def approve(path: str) -> None:
     if not is_brief(path):
-        raise ValueError("not a brief in docs/briefs")
+        raise ValueError(f"not a brief in {rel(STEPS['briefs'])}")
     p = ROOT / path
     lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
     if any(re.match(r"Approved:", ln) for ln in lines):
@@ -2715,14 +1250,24 @@ def approve(path: str) -> None:
 
 # ---------------------------------------------------------------- check
 
-def init() -> list[str]:
-    """Create what the loop needs and is missing; never overwrite. Returns what was created."""
+def init(root: str | None = None) -> list[str]:
+    """Create what the loop needs and is missing; never overwrite. Returns what was created. A new project gets its
+    workbench folder at root (default "workbench"); an existing one keeps the root it has."""
+    global WB, YAML, STEPS
     made = []
     if not YAML.exists():
-        DOCS.mkdir(exist_ok=True)
-        YAML.write_text((HERE / "templates" / "decisions.yaml").read_text(encoding="utf-8"), encoding="utf-8")
+        name = (root or DEFAULT_ROOT).strip("/")
+        if not re.fullmatch(r"[\w.-]+", name) or name.startswith("."):
+            raise ValueError(f"root must be one top-level folder name, not {name!r}")
+        WB, YAML = ROOT / name, ROOT / name / "decisions.yaml"
+        STEPS = {k: WB / k for k in STEPS}
+        WB.mkdir(exist_ok=True)
+        tpl = (HERE / "templates" / "decisions.yaml").read_text(encoding="utf-8")
+        YAML.write_text(re.sub(r"^(  root: )\S+", lambda m: m[1] + name, tpl, count=1, flags=re.M), encoding="utf-8")
         made.append(rel(YAML))
-    for d in [*STEPS.values(), DOCS / "notes"]:
+    elif root and root.strip("/") != wbrel():
+        raise ValueError(f"this project's workbench root is {wbrel()}/ already ({rel(YAML)})")
+    for d in [*STEPS.values(), WB / "notes"]:
         if not d.exists():
             d.mkdir(parents=True)
             (d / ".gitkeep").touch()
@@ -2735,28 +1280,123 @@ def init() -> list[str]:
     return made
 
 
+def _git(*a, check=True) -> str:
+    r = subprocess.run(["git", *a], cwd=ROOT, capture_output=True, text=True)
+    if check and r.returncode:
+        raise ValueError(f"git {' '.join(a)}: {r.stderr.strip() or r.stdout.strip()}")
+    return r.stdout
+
+
+TEXT_SUFFIXES = {".md", ".yaml", ".yml", ".html", ".txt", ".json", ".svg", ".csv", ".tex"}
+
+
+def set_board_root(text: str, name: str) -> str:
+    """The decisions file with board.root set, as a line edit that keeps comments and layout."""
+    m = BOARD_KEY.search(text)
+    if not m:
+        if re.search(r"^board:", text, re.M):
+            raise ValueError("board: is not a block mapping in the decisions file; set board.root by hand")
+        return f"board:\n  root: {name}\n" + text
+    block = m[1]
+    if re.search(r"^[ \t]+root:", block, re.M):
+        block = re.sub(r"^([ \t]+root:[ \t]*)[^#\n]*?([ \t]*(?:#.*)?)$", lambda k: f"{k[1]}{name}{k[2]}", block, count=1, flags=re.M)
+    else:
+        ind = re.match(r"[ \t]*", next((ln for ln in block.splitlines() if ln.strip()), "  "))[0] or "  "
+        block = f"{ind}root: {name}\n" + block
+    return text[:m.start(1)] + block + text[m.end(1):]
+
+
+def migrate(to: str = DEFAULT_ROOT, dry: bool = False) -> list[str]:
+    """Move an old project's workbench files from docs/ to their own root folder (git mv), set board.root, and rewrite
+    the exact old paths (docs/briefs/..., /doc/docs/notes/...) in the moved files, README.md, SPEC.md, CLAUDE.md and the
+    board's comment threads. Refuses to run on uncommitted changes in what it touches. Returns what it did (or would do)."""
+    to = to.strip("/")
+    if not re.fullmatch(r"[\w.-]+", to) or to.startswith(".") or to == LEGACY_ROOT:
+        raise ValueError(f"--to must be one new top-level folder name, not {to!r}")
+    if YAML != ROOT / LEGACY_ROOT / "decisions.yaml" or not YAML.exists():
+        raise ValueError(f"nothing to migrate: the decisions file is {rel(YAML) if YAML.exists() else 'missing'}, "
+                         f"and only a project with {LEGACY_ROOT}/decisions.yaml has the old layout")
+    old, target = ROOT / LEGACY_ROOT, ROOT / to
+    if target.exists() and (not target.is_dir() or any(target.iterdir())):
+        raise ValueError(f"{to}/ already exists and is not empty")
+    if _git("rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
+        raise ValueError("not a git repository: migrate moves files with git mv")
+    items = [n for n in WB_ITEMS if (old / n).exists()]
+    others = [rel(ROOT / f) for f in ("README.md", "SPEC.md", "CLAUDE.md") if (ROOT / f).is_file()]
+    if (dirty := _git("status", "--porcelain", "--", *(f"{LEGACY_ROOT}/{n}" for n in items), *others).rstrip()):
+        raise ValueError("uncommitted changes in files migrate moves or rewrites; commit or stash them first:\n" + dirty)
+    untracked = _git("ls-files", "--others", "--", *(f"{LEGACY_ROOT}/{n}" for n in items)).split()
+    if untracked:                              # ignored files git mv would leave behind or refuse
+        raise ValueError("files under the folders to move that git does not track (ignored?); move or delete them first:\n" + "\n".join(untracked[:20]))
+    pat = re.compile(rf"(?<![\w.-]){re.escape(LEGACY_ROOT)}/({'|'.join(map(re.escape, items))})(?![\w-]|\.\w)")
+    new_text = set_board_root(YAML.read_text(encoding="utf-8"), to)   # fails early on a board it cannot edit
+    # what to rewrite, by its path now: every text file being moved, the project's top files, the board's comment threads
+    moved = [p for n in items for p in ([old / n] if (old / n).is_file() else sorted((old / n).rglob("*"))) if p.is_file()]
+    scan = [p for p in moved if p.suffix in TEXT_SUFFIXES] + [ROOT / f for f in others] + sorted((COMMENTS).glob("*.md"))
+    out = [("would " if dry else "") + f"create {to}/"]
+    out += [("would " if dry else "") + f"git mv {LEGACY_ROOT}/{n} {to}/{n}" for n in items]
+    out.append(("would " if dry else "") + f"set board.root: {to} in {to}/decisions.yaml")
+    rewrites = []
+    for p in scan:
+        try:
+            t = new_text if p == YAML else p.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        n = len(pat.findall(t))
+        if n:
+            dest = target / p.relative_to(old) if p.is_relative_to(old) else p
+            rewrites.append((dest, pat.sub(lambda m: f"{to}/{m[1]}", t)))
+            out.append(("would rewrite " if dry else "rewrote ") + f"{n} path{'s' if n != 1 else ''} in {rel(dest)}")
+    left = sorted(p.name + ("/" if p.is_dir() else "") for p in old.iterdir() if p.name not in items) if old.is_dir() else []
+    if left:
+        out.append(f"left in {LEGACY_ROOT}/ as project documents: {', '.join(left)}")
+    if dry:
+        return out
+    target.mkdir(exist_ok=True)
+    for n in items:
+        _git("mv", f"{LEGACY_ROOT}/{n}", f"{to}/{n}")
+    (target / "decisions.yaml").write_text(new_text, encoding="utf-8")
+    for dest, t in rewrites:
+        dest.write_text(t, encoding="utf-8")
+    locate()
+    out.append(f"done: the workbench root is {wbrel()}/. Review with git status, run workbench check, then commit.")
+    return out
+
+
 def check() -> list[str]:
     """Decision docs agree: ids unique, references exist (bare card ids, 'decided A1, A2', 'decided A1–A6'), decided cards
     complete, superseded text gone, SPEC cites touches."""
     if not YAML.exists():
-        return ["no docs/decisions.yaml: run workbench init"]
-    doc, bad = load(), []
-    cards = doc["decisions"]
+        return [f"no {DEFAULT_ROOT}/decisions.yaml (or {LEGACY_ROOT}/decisions.yaml in an older project): run workbench init"]
+    try:
+        doc, bad = load(), []
+    except (yaml.YAMLError, OSError) as ex:
+        return [f"{rel(YAML)}: cannot be read as YAML: {ex}"]
+    if YAML.parent.resolve() != WB.resolve():
+        bad.append(f"{rel(YAML)}: board.root says {wbrel()}, but the decisions file is in {rel(YAML.parent)}/ "
+                   f"(move the files there, or correct board.root)")
+    cards = [c for c in doc["decisions"] if isinstance(c, dict) and c.get("id")]
+    if len(cards) != len(doc["decisions"]):
+        bad.append("a decisions entry is not a mapping with an id")
     by_id = {c["id"]: c for c in cards}
     if len(by_id) != len(cards):
         bad.append("duplicate card ids")
     for c in cards:
+        opts = c.get("options") or []
+        if not all(isinstance(o, dict) and "key" in o for o in opts):
+            bad.append(f"{c['id']}: every option needs a key")
+            opts = [o for o in opts if isinstance(o, dict) and "key" in o]
         cid_, st = c.get("id", "?"), c.get("status", "open")
         if st not in ("draft", "open", "decided"):
             bad.append(f"{cid_}: unknown status {st}")
         if not (c.get("title") and c.get("question")):
             bad.append(f"{cid_}: needs a title and a question")
-        if st != "draft" and not (c.get("options") and c.get("rec") in {o["key"] for o in c["options"]}):
+        if st != "draft" and not (opts and c.get("rec") in {o["key"] for o in opts}):
             bad.append(f"{cid_}: needs options and a rec among them")
         if st == "decided" and not c.get("choice"):
             bad.append(f"{cid_}: decided without a choice")
-        bad += [f"{cid_}: depends on unknown {d}" for d in c.get("depends", []) if d not in by_id]
-    texts = {rel(p): p.read_text(encoding="utf-8") for p in [ROOT / "README.md", ROOT / "SPEC.md", *DOCS.glob("*.md")] if p.exists()}
+        bad += [f"{cid_}: depends on unknown {d}" for d in ([c["depends"]] if isinstance(c.get("depends"), str) else c.get("depends") or []) if d not in by_id]
+    texts = {rel(p): p.read_text(encoding="utf-8") for p in [ROOT / "README.md", ROOT / "SPEC.md", *WB.glob("*.md")] if p.exists()}
     for c in cards:
         if c.get("status") != "decided":
             continue
@@ -2783,6 +1423,11 @@ def check() -> list[str]:
         bad += [f"{rel(note)}: {x}" for x in (note_shape(note.read_text(encoding="utf-8")) if note.exists() else [])]
         bad += [f"{rel(note)}: part {k} has ticked statements but waits on {', '.join(ids)}"
                 for k, ids in waiting(txt, status).items() if any(ticked.get(k, []))]
+    later = later_ids(doc)
+    for p in [*STEPS["briefs"].glob("*.md"), *STEPS["builds"].glob("*.md"), *STEPS["audits"].glob("*.md")]:
+        bad += [f"{rel(p)}: deferred {i}, which is not on the deferred-work list in README.md"
+                for i in sorted(set(re.findall(r"\bdeferred ([A-Za-z]\w*[.\-]\d+)\b", p.read_text(encoding="utf-8")))) if i not in later]
+    bad += run_checks(doc)
     letters = "".join(g["prefix"] for g in doc["groups"] if len(str(g.get("prefix", ""))) == 1)
     token = re.compile(rf"(?<![§\w.\-/#])[{letters}]\d{{1,2}}\b(?![.\-]\d)") if letters else None
     for n, t in texts.items():
@@ -2791,6 +1436,24 @@ def check() -> list[str]:
         if token:   # a bare letter-and-number is a card (a SPEC section is written §3), and must exist
             bad += [f"{n}:{k}: no card {m[0]} (write a SPEC section as §3)" for k, l in enumerate(t.splitlines(), 1)
                     for m in token.finditer(l) if m[0] not in by_id]
+    return bad
+
+
+def run_checks(doc) -> list[str]:
+    """The project's own rules: each command in board.checks runs from the project root; a non-zero exit is a failure."""
+    cmds = doc["board"].get("checks") or []
+    if isinstance(cmds, str):
+        cmds = [cmds]
+    bad = []
+    for cmd in cmds:
+        try:
+            r = subprocess.run(str(cmd), shell=True, cwd=ROOT, capture_output=True, text=True, timeout=1800)
+        except subprocess.TimeoutExpired:
+            bad.append(f"check '{cmd}' timed out")
+            continue
+        if r.returncode:
+            tail = "\n".join((r.stdout + r.stderr).strip().splitlines()[-12:])
+            bad.append(f"check '{cmd}' failed (exit {r.returncode})" + (f":\n{tail}" if tail else ""))
     return bad
 
 
@@ -2807,6 +1470,13 @@ def decided_refs(text: str) -> set[str]:
     return out
 
 # ---------------------------------------------------------------- server
+
+def html_doc(p: Path) -> bool:
+    """An HTML page /doc/ serves as it is: one under the workbench root (explainers), in the project's docs/ folder, or
+    the project's map page."""
+    p = p.resolve()
+    return p.is_relative_to(WB.resolve()) or p.is_relative_to((ROOT / "docs").resolve()) or p == map_path()
+
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format, *args):
@@ -2842,41 +1512,53 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def route(self, head=False):
         if not self.allowed():
             return
+        locate()
         path = self.path.split("?")[0].split("#")[0]
         try:
             qs = urllib.parse.parse_qs(self.path.partition("?")[2])
+            if path == "/api/state":
+                return self.reply(json.dumps(api.state(sys.modules[__name__])).encode(), "application/json", head=head)
+            if path == "/api/link":
+                p, frag = api.link_target(sys.modules[__name__], qs.get("u", [""])[0])
+                return self.reply(json.dumps(dict(path=p, frag=frag)).encode(), "application/json", head=head)
+            if path == "/api/key":
+                return self.reply(api.key(sys.modules[__name__]).encode(), "text/plain", head=head)
+            if path == "/api/doc":
+                try:
+                    return self.reply(json.dumps(api.document(sys.modules[__name__], qs.get("path", [""])[0])).encode(), "application/json", head=head)
+                except FileNotFoundError:
+                    return self.send_error(404)
             if path in ("/", "/index.html"):
-                return self.reply(view_now(qs.get("w", [None])[0]).encode(), head=head)
-            if path == "/build":                     # the old Build view lives on Now
+                return self.reply((HERE / "web" / "index.html").read_bytes(), head=head)
+            if path in ("/app.js", "/read.js", "/style.css"):
+                kinds = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
+                f = HERE / "web" / path[1:]
+                return self.reply(f.read_bytes(), kinds[f.suffix], head=head)
+            old = {"/cards": "#/cards", "/build": "#/work", "/library": "#/docs", "/audits": "#/work"}   # the pages of earlier versions
+            if path in old or path == "/map":
+                to = "#/doc/" + rel(map_path()) if path == "/map" else old[path]
+                if qs.get("w") and path in ("/build", "/audits"):
+                    to = "#/work/" + urllib.parse.quote(qs["w"][0]) + ("/audit" if path == "/audits" else "")
                 self.send_response(302)
-                self.send_header("Location", "/" + (f"?w={urllib.parse.quote(qs['w'][0])}" if qs.get("w") else ""))
+                self.send_header("Location", "/" + to)
                 self.end_headers()
                 return
-            if path == "/cards":
-                return self.reply(view_cards().encode(), head=head)
-            if path == "/library":
-                return self.reply(view_library().encode(), head=head)
-            if path == "/map":
-                return self.reply(view_map().encode(), head=head)
-            if path == "/audits":
-                return self.reply(view_audits(qs.get("w", [None])[0]).encode(), head=head)
-            if path == "/pulse" and is_brief(q := urllib.parse.parse_qs(self.path.partition("?")[2]).get("b", [""])[0]):
-                a = "fix" if "a=fix" in self.path else "build"
-                return self.reply(json.dumps(pulse_data(q, a)).encode(), "application/json", head=head)
-            if path == "/state":
-                return self.reply(state_key().encode(), "text/plain", head=head)
-            if path.startswith("/doc/") and (p := self.inside(path[5:], {".html"})) and p.is_relative_to(DOCS):
+            if path.startswith("/doc/") and (p := self.inside(path[5:], {".html"})) and html_doc(p):
                 return self.reply(p.read_bytes(), mtime=p.stat().st_mtime, head=head)
-            if path.startswith("/doc/") and (p := self.inside(path[5:], {".md"})):
-                return self.reply(doc_page(p).encode(), mtime=p.stat().st_mtime, head=head)
+            if path.startswith("/doc/") and (p := self.inside(path[5:], {".md"})):      # links in older comment files
+                self.send_response(302)
+                self.send_header("Location", "/#/doc/" + urllib.parse.quote(rel(p)))
+                self.end_headers()
+                return
             types = {".png": "image/png", ".svg": "image/svg+xml", ".jpg": "image/jpeg", ".webp": "image/webp", ".gif": "image/gif"}
             if path.startswith("/raw/") and (p := self.inside(path[5:], types)):
                 return self.reply(p.read_bytes(), types[p.suffix], mtime=p.stat().st_mtime, head=head)
-            p = (ROOT / "reports" / path.lstrip("/")).resolve()
-            if p.suffix == ".html" and p.is_file() and p.is_relative_to(ROOT / "reports"):
+            rd = reports_dir().resolve()
+            p = (rd / path.lstrip("/")).resolve()
+            if p.suffix == ".html" and p.is_file() and p.is_relative_to(rd):
                 return self.reply(p.read_bytes(), mtime=p.stat().st_mtime, head=head)
         except Exception as ex:                                # show the error instead of a dead page
-            return self.reply(page("Error", f"<main><h1>Error</h1><pre>{e(type(ex).__name__ + ': ' + str(ex))}</pre></main>").encode(), code=500, head=head)
+            return self.reply(f"{type(ex).__name__}: {ex}".encode(), "text/plain; charset=utf-8", code=500, head=head)
         self.send_error(404)
 
     do_GET = lambda self: self.route()
@@ -2885,12 +1567,21 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
-        raw = self.rfile.read(int(self.headers.get("Content-Length", 0))).decode("utf-8")
+        locate()
+        try:
+            n = int(self.headers.get("Content-Length", 0))
+        except ValueError:
+            n = -1
+        if not 0 <= n <= 1_000_000:
+            return self.reply(b"bad length", "text/plain", code=400)
+        raw = self.rfile.read(n).decode("utf-8")
         try:
             if self.path == "/inbox":
                 STATE.mkdir(exist_ok=True)
                 stamp = f"{datetime.now():%Y-%m-%d %H:%M:%S}"
-                INBOX.write_text(f"Sent from the board {stamp}\n\n{raw}\n", encoding="utf-8")
+                block = f"Sent from the board {stamp}\n\n{raw}\n"
+                prior = INBOX.read_text(encoding="utf-8") if INBOX.exists() else ""      # marks not yet recorded stay: a second Send adds to them
+                INBOX.write_text(prior + ("\n---\n\n" if prior else "") + block, encoding="utf-8")
                 with open(STATE / "history.md", "a", encoding="utf-8") as f:
                     f.write(f"\n## {stamp}\n\n{raw}\n")
                 msg = "saved"
@@ -2918,10 +1609,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
 
 def cards_cli(ids: list[str], listing: bool) -> str:
-    """Cards without reading docs/decisions.yaml whole: one line each (--list), or the named cards' yaml as written,
+    """Cards without reading the decisions file whole: one line each (--list), or the named cards' yaml as written,
     each headed by its line range, so a session can read or edit just those lines."""
     if not YAML.exists():
-        return "no docs/decisions.yaml"
+        return f"no {DEFAULT_ROOT}/decisions.yaml: run workbench init"
     lines = YAML.read_text(encoding="utf-8").split("\n")
     starts = [(i, m[1], m[2]) for i, l in enumerate(lines) if (m := re.match(r"^(\s*)- id:\s*['\"]?([\w.-]+)", l))]
     if listing or not ids:
@@ -2941,13 +1632,15 @@ def cards_cli(ids: list[str], listing: bool) -> str:
             j += 1
         while j > i + 1 and not lines[j - 1].strip():
             j -= 1
-        out.append(f"# {want}: docs/decisions.yaml lines {i + 1}-{j}\n" + "\n".join(lines[i:j]))
+        out.append(f"# {want}: {rel(YAML)} lines {i + 1}-{j}\n" + "\n".join(lines[i:j]))
     return "\n\n".join(out)
 
 
 def answers_cli(note: str) -> str:
     """The Open items of a build note's ## Next with the user's latest answer to each (and an unreplied Ask), so a
     session reads only what is live instead of the whole answers file."""
+    if not (ROOT / note).is_file():
+        sys.exit(f"no such note: {note}")
     w = {"build": rel(ROOT / note) if (ROOT / note).exists() else note}
     qs, th = open_questions(w), thread(w)
     if not qs:
@@ -2964,15 +1657,30 @@ def answers_cli(note: str) -> str:
 def main():
     global PORT, ENV
     ap = argparse.ArgumentParser(description="workbench dashboard; run from the project root")
-    ap.add_argument("command", nargs="?", choices=["serve", "check", "init", "card", "answers", "tidy"], default="serve")
+    ap.add_argument("command", nargs="?", choices=["serve", "check", "init", "card", "answers", "tidy", "root", "migrate"], default="serve")
     ap.add_argument("args", nargs="*", help="card: card ids (none: all, one line each); answers: the build note's path")
     ap.add_argument("--list", action="store_true", help="card: one line per card")
+    ap.add_argument("--root", help=f"init: the workbench folder of a new project (default {DEFAULT_ROOT})")
+    ap.add_argument("--to", default=DEFAULT_ROOT, help=f"migrate: the new workbench folder (default {DEFAULT_ROOT})")
+    ap.add_argument("--dry-run", action="store_true", help="migrate: print what it would do, change nothing")
     ap.add_argument("--port", type=int, default=PORT)
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="set in every session a button opens")
     a = ap.parse_args()
     if a.command == "init":
-        made = init()
+        try:
+            made = init(a.root)
+        except ValueError as ex:
+            sys.exit(str(ex))
         print("created: " + ", ".join(made) if made else "nothing to create")
+        return
+    if a.command == "root":                 # for skills and scripts: where the workbench's files live
+        print(wbrel())
+        return
+    if a.command == "migrate":
+        try:
+            print("\n".join(migrate(a.to, a.dry_run)))
+        except ValueError as ex:
+            sys.exit(str(ex))
         return
     if a.command == "tidy":
         print("removed: " + ", ".join(g) if (g := tidy_state()) else "nothing to remove")
@@ -2982,7 +1690,7 @@ def main():
         return
     if a.command == "answers":
         if len(a.args) != 1:
-            sys.exit("usage: workbench answers docs/builds/<file>.md")
+            sys.exit(f"usage: workbench answers {rel(STEPS['builds'])}/<file>.md")
         print(answers_cli(a.args[0]))
         return
     if a.command == "check":

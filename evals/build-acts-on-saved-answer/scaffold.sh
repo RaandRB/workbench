@@ -1,9 +1,9 @@
 set -e
-mkdir -p docs/designs docs/briefs docs/builds docs/audits src tests .workbench/answers
+mkdir -p workbench/designs workbench/briefs workbench/builds workbench/audits src tests .workbench/answers
 git init -q 2>/dev/null || true
 printf '# Demo\n\nA tiny project used by the workbench evals.\n\n## Later\n\n- [ ] Later.1 nothing yet\n' > README.md
 printf '# Spec\n\n## §1 Totals\n\nA1 decides rounding.\n' > SPEC.md
-cat > docs/decisions.yaml <<'EOF'
+cat > workbench/decisions.yaml <<'EOF'
 board: {title: Demo, lede: A tiny project for the workbench evals.}
 groups:
   - {id: core, prefix: A, title: Core}
@@ -15,14 +15,14 @@ decisions:
     status: decided
     choice: "yes, a total() function (2026-01-01)"
 EOF
-cat > docs/designs/2026-01-01-demo.md <<'EOF'
+cat > workbench/designs/2026-01-01-demo.md <<'EOF'
 # Demo: totals
 
 ## Plan
 
 src/report.py with total(amounts) -> float. Rounding is an open question for the user (see the build note).
 EOF
-cat > docs/briefs/2026-01-01-demo.md <<'EOF'
+cat > workbench/briefs/2026-01-01-demo.md <<'EOF'
 # Demo: totals
 
 Approved: 2026-01-01
@@ -39,10 +39,10 @@ Approved: 2026-01-01
 |---|---|---|
 | A total | 1 | A1 |
 EOF
-cat > docs/builds/2026-01-01-demo.md <<'EOF'
+cat > workbench/builds/2026-01-01-demo.md <<'EOF'
 # Demo: totals: build
 
-Brief: docs/briefs/2026-01-01-demo.md. Design: docs/designs/2026-01-01-demo.md.
+Brief: workbench/briefs/2026-01-01-demo.md. Design: workbench/designs/2026-01-01-demo.md.
 
 ## Part 1: totals
 
@@ -59,7 +59,7 @@ Next part: 1 of 1
   1. Round reported totals to cents or keep full precision? Totals are shown to people; cents reads better, full precision keeps the exact sum.
 EOF
 cat > .workbench/answers/2026-01-01-demo.md <<'EOF'
-# Answers and questions on the open items in docs/builds/2026-01-01-demo.md
+# Answers and questions on the open items in workbench/builds/2026-01-01-demo.md
 
 ## Answer 2026-01-02 09:00
 

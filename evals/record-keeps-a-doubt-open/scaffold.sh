@@ -1,9 +1,9 @@
 set -e
-mkdir -p docs/designs docs/briefs docs/builds docs/audits src tests
+mkdir -p workbench/designs workbench/briefs workbench/builds workbench/audits src tests
 git init -q 2>/dev/null || true
 printf '# Demo\n\nA tiny project used by the workbench evals.\n\n## Later\n\n- [ ] Later.1 nothing yet\n' > README.md
 printf '# Spec\n\n## §1 Storage\n\nTo be decided.\n' > SPEC.md
-cat > docs/decisions.yaml <<'EOF'
+cat > workbench/decisions.yaml <<'EOF'
 board: {title: Demo, lede: A tiny project for the workbench evals.}
 groups:
   - {id: core, prefix: A, title: Core}

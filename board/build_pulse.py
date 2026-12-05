@@ -14,6 +14,9 @@ earlier part's leftovers done); or after it finished its part when no audit is d
 prompt to WORKBENCH_RELAUNCH and ends the claude process; the launch script reads the flag and starts that session. Open
 questions for the user, or the user typing in the session, stop the chain.
 
+Idle file: the Stop hook (--idle) writes WORKBENCH_IDLE, a prompt (--busy) or a tool call removes it; the dashboard shows
+"working" only without it, so a finished session whose tab is still open no longer blinks.
+
 Note guard: after every tool call it keeps a copy of the build note; a write that drops sections (a whole-note rewrite
 gone wrong) is undone from the copy and the session is told to redo its change with Edit.
 """
@@ -170,15 +173,15 @@ def guard_note(note: Path, pulse: Path) -> str:
 
 
 def claude_pid() -> int | None:
-    """The claude process this hook runs under: walk up the parents."""
+    """The claude process this hook runs under: walk up the parents (ps, so it works on Linux and macOS)."""
     pid = os.getppid()
     for _ in range(8):
         try:
-            argv0 = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")[0].decode()
-            if Path(argv0).name == "claude":
+            ps = lambda f: subprocess.run(["ps", "-o", f + "=", "-p", str(pid)], capture_output=True, text=True, timeout=5).stdout.strip()
+            if Path(ps("comm")).name == "claude":
                 return pid
-            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-        except (OSError, ValueError, IndexError):
+            pid = int(ps("ppid"))
+        except (OSError, ValueError, subprocess.SubprocessError):
             return None
         if pid <= 1:
             return None
@@ -227,7 +230,22 @@ def on_stop() -> None:
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
+def set_idle(idle: bool) -> None:
+    """The dashboard counts a session as working only while its idle file is absent: the Stop hook writes it (the turn is
+    over: the session waits for the user, or is done), the user's next prompt and every tool call remove it."""
+    f = os.environ.get("WORKBENCH_IDLE")
+    if not f:
+        return
+    p = Path(f)
+    if idle:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(str(int(time.time())))
+    else:
+        p.unlink(missing_ok=True)
+
+
 def main() -> None:
+    set_idle(False)
     note, pulse = os.environ.get("WORKBENCH_NOTE"), os.environ.get("WORKBENCH_PULSE")
     if not (note and pulse):
         return
@@ -296,4 +314,9 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    on_stop() if "--stop" in sys.argv else main()
+    if "--idle" in sys.argv:
+        set_idle(True)
+    elif "--busy" in sys.argv:
+        set_idle(False)
+    else:
+        on_stop() if "--stop" in sys.argv else main()

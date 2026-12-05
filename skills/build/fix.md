@@ -1,6 +1,6 @@
 # Fix session
 
-Read the latest `## Audit after part k` in docs/audits/<same file name>. First settle the picks, so the user never needs a separate step:
+Read the latest `## Audit after part k` in <root>/audits/<same file name>. First settle the picks, so the user never needs a separate step:
 - An unanswered comment in .workbench/comments/audit--<file name> (a `## Comment` after the last `## Reply`) is the user's pick or question: do what [../revise/audit.md](../revise/audit.md) says (record `## User picks`, append the reply), then carry on below. A comment that only asks a question or disputes a finding picks nothing: answer it and stop.
 - No open comment and no `## User picks` for this audit: say so and stop. Ask if a pick is unclear.
 

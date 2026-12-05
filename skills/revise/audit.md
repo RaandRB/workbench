@@ -1,6 +1,6 @@
 # Revise audit comments
 
-The user's comments on the audit docs/audits/<same file name> are in .workbench/comments/audit--<file name>.
+The user's comments on the audit <root>/audits/<same file name> are in .workbench/comments/audit--<file name>.
 
 Same thread rules (one `## Reply` after the last comment). The brief is not edited. Instead:
 

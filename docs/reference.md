@@ -2,7 +2,7 @@
 
 Everything the README used to hold, moved here unchanged except for paths. The picture of the loop is [overview.html](overview.html); the README has the install steps and the command list.
 
-A Claude Code plugin for building software in a loop where you make the decisions and Claude proposes, builds and is checked by a fresh context. Eleven skills, three reviewer agents (no edit tools) and a local dashboard. All state lives in plain files in your repo.
+A plugin for Antigravity (`agy`) and Claude Code for building software in a loop where you make the decisions and the agent proposes, builds and is checked by a fresh context. Eleven skills, three reviewer agents (no edit tools) and a local dashboard. All state lives in plain files in your repo.
 
 <p align="center"><img src="loop.svg" alt="Five phases left to right: Frame once, then Decide, Plan, Build and Close. Decide, Plan and Build each repeat; a design or build that meets a new question goes back to Decide, and Close leads to the next stage at Decide." width="100%"></p>
 
@@ -26,18 +26,29 @@ Principles:
 
 ## Quick start
 
+**Antigravity (`agy`):**
+
+```sh
+git clone https://github.com/RaandRB/workbench ~/workbench
+mkdir -p ~/.gemini/config/plugins
+ln -s ~/workbench ~/.gemini/config/plugins/workbench   # or .agents/plugins/workbench per project
+ln -s ~/workbench/bin/workbench ~/.local/bin/          # the dashboard command (needs uv)
+```
+
+**Claude Code:**
+
 ```sh
 git clone https://github.com/RaandRB/workbench ~/workbench
 claude plugin marketplace add ~/workbench
 claude plugin install workbench@workbench
-ln -s ~/workbench/bin/workbench ~/.local/bin/     # the dashboard command (needs uv)
+ln -s ~/workbench/bin/workbench ~/.local/bin/          # the dashboard command (needs uv)
 ```
 
 In a project:
 
-1. `/workbench:setup` creates the `workbench/` folder (the decisions file and the document folders) and a short CLAUDE.md section.
+1. `/workbench:setup` creates the `workbench/` folder (the decisions file and the document folders) and a short `AGENTS.md` (or `CLAUDE.md`) section.
 2. `/workbench:frame` asks what the project is for and writes the stages, a SPEC skeleton and the first questions.
-3. `workbench` from the project root opens the dashboard at http://localhost:8765. From here each step is a button.
+3. `workbench` from the project root opens the dashboard at http://localhost:8765. From here each step is a button. The dashboard defaults to `agy` when `agy` is on PATH, else `claude`; override with `--agent agy|claude` or `WORKBENCH_AGENT=agy|claude`.
 
 ## Steps by phase
 
@@ -94,7 +105,7 @@ Build sessions keep a build note, which the dashboard reads. In sessions the das
 
 Questions a session leaves for you go as numbered items under the Open line of the note's `## Next`. The dashboard shows each with an answer box; answers and your questions about an item go to `.workbench/answers/<note>`. `/workbench:revise questions` replies to your questions, and the next build session acts on your answers.
 
-It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--env NAME=value` passes a variable to launched sessions (`--env WORKBENCH_CTX_LIMIT=400000` moves the context handoff point; the default is 200k tokens).
+It listens on 127.0.0.1 only and writes only to `.workbench/` and a brief's `Approved:` line. `--port` changes the port; `--agent agy|claude` (or `WORKBENCH_AGENT`) chooses the agent CLI launched by buttons (`agy -i` / `agy --resume`, or `claude`); `--env NAME=value` passes a variable to launched sessions (`--env WORKBENCH_AUTO_CHAIN=1` opts into unattended part chaining in Claude mode; `--env WORKBENCH_CTX_LIMIT=400000` moves the context handoff point, default 200k tokens).
 
 The same command serves sessions:
 
@@ -102,6 +113,7 @@ The same command serves sessions:
 |---|---|
 | `workbench check` | the decision docs agree (cards, SPEC and README citations, ticked parts only on decided cards) |
 | `workbench card --list`, `workbench card A1 A2` | cards one line each, or just the named cards with their line range, so no session reads `decisions.yaml` whole |
+| `workbench note workbench/builds/<note> next\|part <k>` | one section (`## Next` or `## Part <k>`) of a build note with its line range |
 | `workbench answers workbench/builds/<note>` | the user's latest answer to each open item of a build note |
 | `workbench tidy` | drops week-old launch scripts and prompt files and stale relaunch flags in `.workbench/` (also run on every launch) |
 | `workbench init [--root <name>]` | the `workbench/` folder with the decisions file and document folders, never overwriting |
@@ -110,7 +122,7 @@ The same command serves sessions:
 
 ## Large work: parts
 
-A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. In dashboard-launched sessions (a build typed in a plain terminal has no hook, no note guard and no handoff), sessions hand off by themselves, without a button, on Linux, macOS and WSL (it finds the claude process with `ps`): when the context passes 200k tokens (`WORKBENCH_CTX_LIMIT`), the hook asks the session to write `Resume:` and a fresh session continues the same part; a session that finishes an earlier part's leftovers writes `Resume:` for its own part and ends, so the part starts in a clean context; and a finished part is followed by the next one unless an audit is due. A question for the user under Open, or the user typing in the session, stops the chain (at most 12 sessions per launch). A write that cuts sections out of the build note is undone by the hook. A statement you defer is marked `[~]` with its deferred-work id and counts as closed. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
+A brief too large for one session is cut into `## Part k` sections. Each build session builds the next part, ticks its statements in the build note as their tests pass, and rewrites the note's `## Next`. By default, the human stays in the loop at every part boundary. In Claude Code dashboard-launched sessions, unattended auto-chaining is opt-in via `WORKBENCH_AUTO_CHAIN=1` (e.g. `workbench --agent claude --env WORKBENCH_AUTO_CHAIN=1`): when enabled, sessions hand off by themselves on Linux, macOS and WSL (it finds the claude process with `ps`) when context passes 200k tokens (`WORKBENCH_CTX_LIMIT`), after finishing an earlier part's leftovers, or after a finished part when no audit is due. A question for the user under Open, or the user typing in the session, stops the chain (at most 12 sessions per launch). A write that cuts sections out of the build note, shrinks it over 40%, or removes an already-ticked `- [x]` statement is undone by the hook. A statement you defer is marked `[~]` with its deferred-work id and counts as closed. The brief's `Audits after parts: 2, 4` line says where audits fall; the last part is always audited. A part that waits on an undecided card shows as waiting, and `workbench check` fails if it is built anyway.
 
 ## Models
 
@@ -118,7 +130,7 @@ A brief too large for one session is cut into `## Part k` sections. Each build s
 |---|---|
 | frame, research, design, the auditor | setup, scope, record, brief, build, audit, revise, spec, the challenger, the reviewer |
 
-The model is the `model:` line in each skill and agent; the dashboard passes it with `--model`.
+The model is the `model:` line in each skill and agent; in Claude Code mode the dashboard passes it with `--model` (skipped in `agy` mode).
 
 ## Layout
 
@@ -146,7 +158,7 @@ board:
 
 ## Requirements
 
-git, `uv`, `python3` and `claude` on PATH; `workbench` linked into PATH (see Quick start); a terminal the dashboard can open (wt.exe, macOS Terminal or x-terminal-emulator). Stage items are `- [ ]` lines under `### <stage>` in README.md; deferred work is a list under `## Later` (or `board.later`) whose items start with an id such as `V2.7`, and `workbench check` fails on a `deferred <id>` that is not on it. Commands find the project root from any subdirectory (the nearest folder with a decisions file or .git).
+git, `uv`, `python3` and `agy` or `claude` on PATH; `workbench` linked into PATH (see Quick start); a terminal the dashboard can open (wt.exe, macOS Terminal or x-terminal-emulator). Stage items are `- [ ]` lines under `### <stage>` in README.md; deferred work is a list under `## Later` (or `board.later`) whose items start with an id such as `V2.7`, and `workbench check` fails on a `deferred <id>` that is not on it. Commands find the project root from any subdirectory (the nearest folder with a decisions file or .git).
 
 ## Tests
 

@@ -1,5 +1,5 @@
 // workbench: one page, hash routes, JSON from /api/state. Files are the memory; this only reads and sends.
-import { richEl, docView, KIND } from "./read.js";
+import { richEl, mdEl, docView, KIND } from "./read.js";
 
 // ---- small helpers
 export function h(tag, attrs, ...kids) {
@@ -188,11 +188,19 @@ function home() {
     h("section", { class: "sec" }, h("h2", {}, "What needs you", h("small", {}, you.length ? you.length + " to do" : "")),
       you.length ? h("div", { class: "todo" }, you.map(todoItem)) : h("div", { class: "sheet clear" }, S.todo.length ? "Nothing waits for you. Claude can work on the steps below." : "All clear."), legend()),
     start.length ? h("section", { class: "sec" }, h("h2", {}, "Ready to start", h("small", {}, "each opens a fresh Claude session in a terminal")), h("div", { class: "todo" }, start.map(todoItem))) : "",
+    scopeForm(),
     toRead.length ? h("section", { class: "sec" }, h("h2", {}, "To read before you choose"), h("div", { class: "sheet" }, h("ul", { class: "dl" }, toRead.map(x => docRow(x, 0))))) : "",
     h("section", { class: "sec" }, h("h2", {}, "Where the project stands"), h("p", { class: "sec-note" }, "Frame once, then decide, plan and build round by round; close writes the spec as built."),
       h("div", { class: "phases sheet" }, S.phases.map(p => h("div", { class: "phase" + (p.cur ? " cur" : "") }, h("h3", {}, p.title), h("p", {}, p.line)))),
       stages()),
   ];
+}
+function scopeForm() {
+  const inp = h("input", { type: "text", placeholder: "An area to scope, in your own words", "aria-label": "Area to scope", style: "flex:1;min-width:220px" });
+  const go1 = async () => { const t = inp.value.trim(); if (!t) return; try { toast(await api("/launch", { action: "scope", arg: t })); inp.value = ""; } catch (x) { toast(x.message, true); } };
+  inp.addEventListener("keydown", e => { if (e.key === "Enter") go1(); });
+  return h("section", { class: "sec" }, h("h2", {}, "Scope something else"), h("p", { class: "sec-note" }, "Name an area and Claude proposes the questions to decide for it."),
+    h("div", { class: "scopeform" }, inp, h("button", { class: "btn you", onclick: go1 }, "Scope it")));
 }
 function stages() {
   if (!S.stages.length) return h("div", { class: "sheet empty stagebox" }, "No stages yet. Frame the project to write them.");
@@ -369,7 +377,7 @@ function auditBox(w, a) {
     a.findings.map(f => h("div", { class: "find" }, pickable ? h("label", { class: "sev " + f.sev, style: "cursor:pointer" }, (boxes[f.label] = h("input", { type: "checkbox", style: "margin-right:4px", checked: f.sev === "high" || f.sev === "medium" })), f.label) : h("span", { class: "sev " + f.sev }, f.label),
       h("div", {}, h("div", { class: "s" }, richEl(f.summary, "span")), f.change ? h("div", { class: "fx" }, "Fix: ", richEl(f.change, "span")) : ""),
       h("span", { class: "chip o-" + (f.o || "waiting") }, a.picks && chosen.has(f.label) && !f.o ? "picked" : OUT[f.o] || f.o || (a.picks ? "not picked" : "")),
-      f.body ? h("details", {}, h("summary", {}, "Detail"), h("div", { class: "pre" }, f.body.trim())) : "")),
+      f.body ? h("details", {}, h("summary", {}, "Detail"), mdEl(f.body.trim(), w.audit)) : "")),
     pickable ? h("div", { class: "pad actions", style: "border-top:1px solid var(--rule-2)" }, h("button", { class: "btn you", onclick: send }, "Save my picks"), h("span", { class: "muted" }, "Then start the session that records them, and Fix."),
       h("a", { class: "btn", href: "#/doc/" + w.audit + "?at=comment" }, "Write a comment instead")) : "");
 }

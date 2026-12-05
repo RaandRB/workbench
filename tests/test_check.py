@@ -81,3 +81,43 @@ def test_root_found_from_subdirectory(tmp_path):
     (p / "src").mkdir()
     assert run(p / "src", "root").stdout.strip() == "workbench"
     assert run(p / "src", "check").returncode == 0
+
+
+def test_note_prints_next_and_part(tmp_path):
+    p = project(tmp_path, GOOD % "")
+    (p / "workbench" / "builds").mkdir()
+    note = p / "workbench" / "builds" / "n.md"
+    note.write_text(textwrap.dedent("""\
+        # Build: demo
+
+        ## Part 1: first
+
+        - [x] One thing
+
+        ## Part 2: second
+
+        - [ ] Two thing
+
+        ## Next
+
+        Next part: 2 of 2
+        - Open: nothing
+    """))
+    r_next = run(p, "note", "workbench/builds/n.md", "next")
+    assert r_next.returncode == 0
+    assert "# workbench/builds/n.md lines" in r_next.stdout
+    assert "Next part: 2 of 2" in r_next.stdout and "## Part 1" not in r_next.stdout
+
+    r_p1 = run(p, "note", "workbench/builds/n.md", "part", "1")
+    assert r_p1.returncode == 0
+    assert "## Part 1: first" in r_p1.stdout and "- [x] One thing" in r_p1.stdout and "## Part 2" not in r_p1.stdout
+
+    r_p2 = run(p, "note", "workbench/builds/n.md", "part", "2")
+    assert r_p2.returncode == 0
+    assert "## Part 2: second" in r_p2.stdout and "- [ ] Two thing" in r_p2.stdout and "## Next" not in r_p2.stdout
+
+    r_missing = run(p, "note", "workbench/builds/n.md", "part", "9")
+    assert r_missing.returncode != 0 and "no ## Part 9" in r_missing.stderr + r_missing.stdout
+
+    r_nofile = run(p, "note", "workbench/builds/missing.md", "next")
+    assert r_nofile.returncode != 0 and "no such note" in r_nofile.stderr + r_nofile.stdout

@@ -1,8 +1,7 @@
 ---
 name: brief
 description: "Write the brief from a design: the page the user reads and approves, the contract the build follows and the audit checks."
-argument-hint: "design path in <root>/designs/"
-disable-model-invocation: true
+argument-hint: "design path in <root>/designs/ (or card ids for a small change with no separate design)"
 model: sonnet
 ---
 
@@ -12,7 +11,7 @@ Goal: <root>/briefs/<same file name as the design>, a page the user reads to und
 
 - What it delivers and why, in plain words, with the card ids (read them with `workbench card <ids>`, never <root>/decisions.yaml whole).
 - Per card: the decision, the idea behind it, and what must hold as checkable statements (known input -> known answer, tolerances, error cases).
-- How it fits: the design in short (where things go, what is reused, what is deleted), linking the design. A ```mermaid diagram if it helps.
+- How it fits: link the design rather than repeating its placement, interface and deletion details verbatim (add a short `## Placement` section here only when a small, contained change skipped a separate design doc). A ```mermaid diagram if it helps.
 - What it deliberately does not do (cite deferred-work ids), order of work, what is left to the builder, known risks.
 - Parts, the `Audits after parts:` line and the card table follow [format.md](format.md); the dashboard parses them.
 - Outcomes, not steps: the builder chooses how.

@@ -68,7 +68,7 @@ INBOX = STATE / "inbox.md"
 COMMENTS = STATE / "comments"                          # one thread per brief: your comments, the revise session's replies
 ID = re.compile(r"(?<![§\w.])([A-Z]\d{1,2})\b")
 SAFE_ARG = re.compile(r"[\w .,:/'?()+=-]{0,400}")
-PORT, ENV = 8765, {}
+PORT, ENV, AGENT = 8765, {}, None
 
 # ---------------------------------------------------------------- reading the repo
 
@@ -1128,8 +1128,65 @@ def tidy_state() -> list[str]:
             gone.append(f"relaunch/{f.name}")
     return gone
 
+def agent_name() -> str:
+    """The active agent CLI backend: --agent, else WORKBENCH_AGENT, else 'agy' if on PATH, else 'claude'."""
+    cand = (AGENT or os.environ.get("WORKBENCH_AGENT") or "").strip().lower()
+    if cand in ("agy", "claude"):
+        return cand
+    return "agy" if shutil.which("agy") else "claude"
+
+
+def auto_chain_enabled() -> bool:
+    """Auto-chaining (process kill + relaunch loop) is opt-in via WORKBENCH_AUTO_CHAIN=1 (off by default)."""
+    return (ENV.get("WORKBENCH_AUTO_CHAIN") or os.environ.get("WORKBENCH_AUTO_CHAIN")) == "1"
+
+
+# Default Antigravity (`agy`) models by step tier — strictly capped at low/medium reasoning, no carbon or high models.
+# Override any tier with WORKBENCH_AGY_MODEL_LOW / WORKBENCH_AGY_MODEL_MED / WORKBENCH_AGY_MODEL_JUDGMENT.
+AGY_LOW_ACTIONS = {"setup", "record", "scope", "revise", "revise-audit", "revise-questions", "spec"}
+AGY_JUDGMENT_ACTIONS = {"frame", "research", "design"}
+AGY_DEFAULTS = {
+    "low": "gemini-4-hydrogen-low",
+    "med": "gemini-4-hydrogen-medium",
+    "judgment": "gemini-4-neon-low",
+}
+
+
+def agy_model(action: str, part_model: str | None = None) -> str:
+    """Resolve the Antigravity model id for an action (low/medium reasoning only; no carbon or high)."""
+    env = {**os.environ, **ENV}
+    low = env.get("WORKBENCH_AGY_MODEL_LOW") or AGY_DEFAULTS["low"]
+    med = env.get("WORKBENCH_AGY_MODEL_MED") or AGY_DEFAULTS["med"]
+    judg = env.get("WORKBENCH_AGY_MODEL_JUDGMENT") or AGY_DEFAULTS["judgment"]
+    if part_model == "opus":
+        return judg
+    if part_model == "sonnet":
+        return med
+    if part_model and part_model.startswith(("gemini-", "claude-")):
+        return part_model
+    if action in AGY_LOW_ACTIONS:
+        return low
+    if action in AGY_JUDGMENT_ACTIONS:
+        return judg
+    return med
+
+
+def agent_command(prompt: str, *, resume: str | None = None, model_name: str | None = None, backend: str | None = None) -> str:
+    """Base CLI command to launch or resume an agent session."""
+    be = backend or agent_name()
+    if be == "agy":
+        if resume:
+            return f"agy --resume {shlex.quote(resume)}"
+        model_ = f"--model {shlex.quote(model_name)} " if model_name else ""
+        return f"agy {model_}-i {shlex.quote(prompt)}" if prompt else f"agy {model_}".strip()
+    if resume:
+        return f"claude --resume {shlex.quote(resume)}"
+    model_ = f"--model {model_name} " if model_name else ""
+    return f"claude {model_}{shlex.quote(prompt)}" if prompt else "claude"
+
+
 def launch(action: str, arg: str) -> str:
-    """Open a terminal running claude with this step's prompt. Without a known terminal, return the command to paste."""
+    """Open a terminal running the active agent CLI with this step's prompt. Without a known terminal, return the command to paste."""
     resume = None
     if action == "resume":                          # arg is "<action>:<brief>": reopen the newest session of that action on that brief
         action, _, arg = arg.partition(":")
@@ -1156,16 +1213,17 @@ def launch(action: str, arg: str) -> str:
         prompt += f" part {k} of {n}" if k else ""
         part_model = part_line((ROOT / arg).read_text(encoding="utf-8"), k or 1, "Model")
     exports = 'export PATH="$HOME/.local/bin:$PATH"\n' + "".join(f"export {k}={shlex.quote(v)}\n" for k, v in ENV.items())
-    model_ = f"--model {m} " if (m := part_model if part_model in ("opus", "sonnet") else model(action)) else ""
-    cmd = f"claude {model_}{shlex.quote(prompt)}" if prompt else "claude"
+    backend = agent_name()
+    m = agy_model(action, part_model) if backend == "agy" else (part_model if part_model in ("opus", "sonnet") else model(action))
+    cmd = agent_command(prompt, resume=resume, model_name=m, backend=backend)
     STATE.mkdir(exist_ok=True)
     tidy_state()
     script = STATE / f"launch-{action}-{datetime.now():%Y%m%d-%H%M%S}.sh"   # one per launch: two quick clicks never share one
-    # A session on a brief leaves a marker while claude runs, so the dashboard shows it instead of a Start button.
+    # A session on a brief leaves a marker while the agent runs, so the dashboard shows it instead of a Start button.
     name = Path(arg).name
     mark = shlex.quote(str(STATE / "running" / f"{action}--{name}")) if action in ACTIONS else ""
     pre = f'mkdir -p "$(dirname {mark})"; echo "$$ $(date +%H:%M)" > {mark}\n' if mark else ""
-    if mark:
+    if mark and backend == "claude":
         # Three things per session on a brief: the session id (kept after the terminal closes, so the Now list can offer
         # "Reopen the session": claude --resume <id>), an idle file (written by the Stop hook when the session has finished
         # its turn, removed by the next prompt or tool call: the board shows "working" only without it), and the hooks.
@@ -1183,13 +1241,12 @@ def launch(action: str, arg: str) -> str:
         script.with_suffix(".json").write_text(json.dumps({"hooks": hooks}), encoding="utf-8")
         pre += ('startsid() { sid=$(python3 -c "import uuid; print(uuid.uuid4())"); '
                 f'mkdir -p "$(dirname {sess})"; echo "$sid" > {sess}; }}\n')
-        if resume:                                  # reopen: the same session, no prompt, no relaunch chain
-            cmd = f"claude --resume {shlex.quote(resume)}"
-        else:
+        if not resume:
             cmd = cmd.replace("claude ", 'claude --session-id "$sid" ', 1)
         cmd = cmd.replace("claude ", f"claude --settings {shlex.quote(str(script.with_suffix('.json')))} ", 1)
         cmd = ("" if resume else "startsid\n") + cmd
-        if action == "build" and not resume:        # build_pulse.py's Stop hook flags a relaunch: a fresh session
+        if action == "build" and not resume and auto_chain_enabled():
+            # Opt-in auto-chaining (WORKBENCH_AUTO_CHAIN=1): build_pulse.py's Stop hook flags a relaunch
             flag = shlex.quote(str(STATE / "relaunch" / name))
             pre += f"export WORKBENCH_RELAUNCH={flag}\n"
             # the flag holds the next session's prompt (the same part after a handoff, the next part after a finished one)
@@ -1209,7 +1266,7 @@ def launch(action: str, arg: str) -> str:
         subprocess.Popen([term, "--", "bash", "-l", str(script)])
     else:
         return f"No terminal found. Run: bash {script}"
-    return f"Opened a terminal: {prompt or 'claude'}"
+    return f"Opened a terminal: {prompt or backend}"
 
 
 def is_brief(path: str) -> bool:
@@ -1322,7 +1379,7 @@ def migrate(to: str = DEFAULT_ROOT, dry: bool = False) -> list[str]:
     if _git("rev-parse", "--is-inside-work-tree", check=False).strip() != "true":
         raise ValueError("not a git repository: migrate moves files with git mv")
     items = [n for n in WB_ITEMS if (old / n).exists()]
-    others = [rel(ROOT / f) for f in ("README.md", "SPEC.md", "CLAUDE.md") if (ROOT / f).is_file()]
+    others = [rel(ROOT / f) for f in ("README.md", "SPEC.md", "AGENTS.md", "CLAUDE.md") if (ROOT / f).is_file()]
     if (dirty := _git("status", "--porcelain", "--", *(f"{LEGACY_ROOT}/{n}" for n in items), *others).rstrip()):
         raise ValueError("uncommitted changes in files migrate moves or rewrites; commit or stash them first:\n" + dirty)
     untracked = _git("ls-files", "--others", "--", *(f"{LEGACY_ROOT}/{n}" for n in items)).split()
@@ -1654,16 +1711,41 @@ def answers_cli(note: str) -> str:
     return "\n\n".join(out)
 
 
+def note_cli(note: str, args: list[str]) -> str:
+    """One section of a build note: 'next' (## Next) or 'part <k>' (## Part <k>), headed with its line range."""
+    p = ROOT / note
+    if not p.is_file():
+        sys.exit(f"no such note: {note}")
+    if args == ["next"]:
+        pat, label = re.compile(r"^## Next\b"), "## Next"
+    elif len(args) == 2 and args[0] == "part" and re.fullmatch(r"\d+", args[1]):
+        pat, label = re.compile(rf"^## Part {args[1]}\b"), f"## Part {args[1]}"
+    else:
+        sys.exit(f"usage: workbench note {rel(STEPS['builds'])}/<file>.md next|part <k>")
+    lines = p.read_text(encoding="utf-8").split("\n")
+    i = next((idx for idx, ln in enumerate(lines) if pat.match(ln)), None)
+    if i is None:
+        sys.exit(f"no {label} section in {note}")
+    j = i + 1
+    while j < len(lines) and not lines[j].startswith("## "):
+        j += 1
+    while j > i + 1 and not lines[j - 1].strip():
+        j -= 1
+    disp = rel(p) if p.resolve().is_relative_to(ROOT) else str(p)
+    return f"# {disp} lines {i + 1}-{j}\n" + "\n".join(lines[i:j])
+
+
 def main():
-    global PORT, ENV
+    global PORT, ENV, AGENT
     ap = argparse.ArgumentParser(description="workbench dashboard; run from the project root")
-    ap.add_argument("command", nargs="?", choices=["serve", "check", "init", "card", "answers", "tidy", "root", "migrate"], default="serve")
-    ap.add_argument("args", nargs="*", help="card: card ids (none: all, one line each); answers: the build note's path")
+    ap.add_argument("command", nargs="?", choices=["serve", "check", "init", "card", "answers", "note", "tidy", "root", "migrate"], default="serve")
+    ap.add_argument("args", nargs="*", help="card: card ids (none: all, one line each); answers: build note; note: <note> next|part <k>")
     ap.add_argument("--list", action="store_true", help="card: one line per card")
     ap.add_argument("--root", help=f"init: the workbench folder of a new project (default {DEFAULT_ROOT})")
     ap.add_argument("--to", default=DEFAULT_ROOT, help=f"migrate: the new workbench folder (default {DEFAULT_ROOT})")
     ap.add_argument("--dry-run", action="store_true", help="migrate: print what it would do, change nothing")
     ap.add_argument("--port", type=int, default=PORT)
+    ap.add_argument("--agent", choices=["agy", "claude"], default=None, help="agent CLI to launch (default: WORKBENCH_AGENT, else agy if on PATH, else claude)")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE", help="set in every session a button opens")
     a = ap.parse_args()
     if a.command == "init":
@@ -1693,11 +1775,16 @@ def main():
             sys.exit(f"usage: workbench answers {rel(STEPS['builds'])}/<file>.md")
         print(answers_cli(a.args[0]))
         return
+    if a.command == "note":
+        if len(a.args) < 2:
+            sys.exit(f"usage: workbench note {rel(STEPS['builds'])}/<file>.md next|part <k>")
+        print(note_cli(a.args[0], a.args[1:]))
+        return
     if a.command == "check":
         bad = check()
         print("\n".join(bad) if bad else "decision docs agree")
         sys.exit(1 if bad else 0)
-    PORT, ENV = a.port, dict(kv.split("=", 1) for kv in a.env)
+    PORT, ENV, AGENT = a.port, dict(kv.split("=", 1) for kv in a.env), a.agent
     print(f"workbench for {ROOT.name} at http://localhost:{PORT}/   (Ctrl-C to stop)", flush=True)
     try:
         http.server.ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

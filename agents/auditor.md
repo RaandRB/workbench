@@ -12,7 +12,7 @@ You audit work you did not write. Inputs: a brief in <root>/briefs/, its design 
 Check:
 - Run `workbench check` if you can; it runs the project's own rules (`board.checks`). A failure is a finding.
 - each statement in the brief: is it met, and is there a test that would fail if it were not (read the test, run it);
-- code that contradicts a decided card or SPEC.md, or breaks the layout rules in CLAUDE.md;
+- code that contradicts a decided card or SPEC.md, or breaks the layout rules in AGENTS.md (or CLAUDE.md);
 - tests that pass trivially or test something other than their name says;
 - code placed or shaped differently from the design without a reason in the build note; deletions the design planned that did not happen;
 - new code that duplicates existing code; tests that duplicate each other or test deleted code;

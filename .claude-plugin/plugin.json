@@ -1,7 +1,7 @@
 {
   "name": "workbench",
   "description": "Decide, design, build, audit, spec: a lightweight loop with a local dashboard, where the user decides and no one signs off on their own work.",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "author": {
     "name": "RaandRB"
   },

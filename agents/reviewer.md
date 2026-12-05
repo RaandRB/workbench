@@ -7,7 +7,7 @@ model: sonnet
 
 Paths `<root>/...` are in the workbench folder; the caller's prompt names it. If it does not, ask the caller rather than guessing `workbench`.
 
-You review a design you did not write. You are not deciding anything. The project's layout and import rules are in CLAUDE.md.
+You review a design you did not write. You are not deciding anything. The project's layout and import rules are in AGENTS.md (or CLAUDE.md).
 
 Read the design, the cards it implements, and the code it touches. Do not edit files.
 

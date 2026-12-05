@@ -2,7 +2,6 @@
 name: frame
 description: "Frame the project before any area is scoped: purpose and non-goals, the stages as README checklists, a SPEC skeleton, and draft cards for the foundations. Run once after setup, and again to add or re-cut a stage."
 argument-hint: "empty for the whole project, or the stage to add or re-cut"
-disable-model-invocation: true
 model: opus
 ---
 
@@ -10,8 +9,8 @@ First run `workbench root` and use its output wherever `<root>` appears below (`
 
 Goal: the large sections exist before /workbench:scope needs them. The user can see what the project is for, how it is cut into stages, and which foundational choices come first.
 
-- Read what is there: README.md, SPEC.md, CLAUDE.md, <root>/charter.md, decided cards, the code. With $ARGUMENTS, frame only that stage. Ticked items and stages with work in flight stay as they are; to change those, ask the user.
-- Ask before writing, a few questions at a time (AskUserQuestion where the options are clear): what it is for and who uses it, what done looks like, what it must not do, constraints (language, data, hardware, time), what already exists. Stop when the stages can be cut, and say what you assumed.
+- Read what is there: README.md, SPEC.md, AGENTS.md (or CLAUDE.md), <root>/charter.md, decided cards, the code. With $ARGUMENTS, frame only that stage. Ticked items and stages with work in flight stay as they are; to change those, ask the user.
+- Ask before writing, a few questions at a time (ask the user, using the interactive question tool where the options are clear): what it is for and who uses it, what done looks like, what it must not do, constraints (language, data, hardware, time), what already exists. Stop when the stages can be cut, and say what you assumed.
 - <root>/charter.md: purpose, users, what done looks like, non-goals, constraints. One page in plain words. Later steps check scope against it: cite it, do not repeat it.
 - README.md: one `### Stage k: <name>` section per stage, with `- [ ]` items that are checkable outcomes, and the deferred-work list (`board.later` in <root>/decisions.yaml). A project without code starts with Stage 0, the skeleton: package layout and import order, the test harness with one passing test, and `workbench check` passing. Each stage is one brief, cut into parts. If a stage needs more than about ten parts, split it into two stages.
 - SPEC.md: one `##` section per area the stages build, each saying `Planned (Stage k).` and what it will hold, so cards and briefs have something to cite. Never describe planned work as built.

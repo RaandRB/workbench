@@ -7,7 +7,7 @@ in the pulse file, which the dashboard shows. When the build note has not change
 (a Status: building line), it adds a line to the session's context asking it to update the note's ticks and Status line,
 at most once per NUDGE_MIN minutes and UNANSWERED times in a row without a note change.
 
-Context handoff: once the session's context passes CTX_LIMIT tokens, it asks the session (once) to finish the statement it
+Context handoff (opt-in via WORKBENCH_AUTO_CHAIN=1, off by default): once the session's context passes CTX_LIMIT tokens, it asks the session (once) to finish the statement it
 is on, write a Resume: line in the note's ## Next and end its turn. Run as a Stop hook (--stop), it decides whether a fresh
 session carries on by itself: after a context handoff; after the session wrote a new Resume: at a natural boundary (an
 earlier part's leftovers done); or after it finished its part when no audit is due next. It then writes the next session's
@@ -17,9 +17,10 @@ questions for the user, or the user typing in the session, stop the chain.
 Idle file: the Stop hook (--idle) writes WORKBENCH_IDLE, a prompt (--busy) or a tool call removes it; the dashboard shows
 "working" only without it, so a finished session whose tab is still open no longer blinks.
 
-Note guard: after every tool call it keeps a copy of the build note; a write that drops sections (a whole-note rewrite
-gone wrong) is undone from the copy and the session is told to redo its change with Edit.
+Note guard: after every tool call it keeps a copy of the build note; a write that drops sections, shrinks the note over 40%,
+or removes an already-ticked '- [x]' statement is undone from the copy and the session is told to redo its change with Edit.
 """
+import collections
 import json
 import shutil
 import os
@@ -149,23 +150,45 @@ def user_spoke(path: str | None) -> bool:
     return n > 0
 
 
+def auto_chain_enabled() -> bool:
+    """Auto-chaining (process kill + relaunch loop) is opt-in via WORKBENCH_AUTO_CHAIN=1 (off by default)."""
+    return os.environ.get("WORKBENCH_AUTO_CHAIN") == "1"
+
+
 def headings(text: str) -> int:
     return len(re.findall(r"^## ", text, re.M))
 
 
+def ticked_statements(text: str) -> list[str]:
+    """Normalized already-ticked '- [x]' (or '- [X]') statements in the build note."""
+    return [" ".join(m.split()) for m in re.findall(r"^\s*- \[[xX]\]\s+(.+)$", text, re.M)]
+
+
 def guard_note(note: Path, pulse: Path) -> str:
-    """Undo a write that cut sections out of the build note; keep the copy current otherwise. Returns a message or ''."""
+    """Undo a write that cut sections, shrank the note sharply, or removed an already-ticked '- [x]' statement;
+    keep the copy current otherwise. Returns a message or ''."""
     snap = pulse.with_suffix(".note")
     if not note.exists():
         return ""
     cur = note.read_text(encoding="utf-8", errors="replace")
     if snap.exists():
         old = snap.read_text(encoding="utf-8", errors="replace")
-        if headings(cur) < headings(old) or len(cur) < 0.6 * len(old):
+        old_t = collections.Counter(ticked_statements(old))
+        cur_t = collections.Counter(ticked_statements(cur))
+        dropped_ticked = [s for s, n in old_t.items() if cur_t[s] < n]
+        reasons = []
+        if headings(cur) < headings(old):
+            reasons.append(f"cut sections from {headings(old)} to {headings(cur)}")
+        if len(cur) < 0.6 * len(old):
+            reasons.append(f"shrank from {len(old)} to {len(cur)} chars")
+        if dropped_ticked:
+            sample = "; ".join(dropped_ticked[:3])
+            reasons.append(f"removed {len(dropped_ticked)} already-ticked statement(s) ({sample})")
+        if reasons:
             bad = pulse.with_suffix(".cut")
             bad.write_text(cur, encoding="utf-8")
             shutil.copyfile(snap, note)
-            return (f"Your last write cut the build note {note} from {headings(old)} sections to {headings(cur)}, so it was "
+            return (f"Your last write to the build note {note} {', '.join(reasons)}, so it was "
                     f"put back as it was before that write (what you wrote is in {bad}). Make the change again with the Edit "
                     "tool on just the lines that change; never rewrite the note whole.")
     snap.write_text(cur, encoding="utf-8")
@@ -189,7 +212,9 @@ def claude_pid() -> int | None:
 
 
 def on_stop() -> None:
-    """Stop hook: start a fresh session by itself when the work can go on without the user (see the module doc)."""
+    """Stop hook: start a fresh session by itself when WORKBENCH_AUTO_CHAIN=1 and the work can go on without the user."""
+    if not auto_chain_enabled():
+        return
     note, pulse, flag = (os.environ.get(k) for k in ("WORKBENCH_NOTE", "WORKBENCH_PULSE", "WORKBENCH_RELAUNCH"))
     if not (note and pulse and flag):
         return
@@ -295,7 +320,7 @@ def main() -> None:
     if stale:
         st["nudged"] = now
     tokens = context_tokens(lines)
-    handoff = tokens > CTX_LIMIT and os.environ.get("WORKBENCH_RELAUNCH") and st.get("handoff") != ev.get("session_id")
+    handoff = tokens > CTX_LIMIT and auto_chain_enabled() and os.environ.get("WORKBENCH_RELAUNCH") and st.get("handoff") != ev.get("session_id")
     if handoff:
         st["handoff"] = ev.get("session_id")
     p.parent.mkdir(parents=True, exist_ok=True)

@@ -79,6 +79,21 @@ def test_state_lists_cards_and_work(server):
     assert any(t["need"] == "you" for t in st["todo"])             # the open card waits for the user
 
 
+def test_nothing_waiting_still_offers_the_next_step(server):
+    root, base = server
+    (root / "workbench" / "decisions.yaml").write_text("board: {root: workbench}\ngroups: [{id: a, prefix: A, title: Curves}]\ndecisions: []\n")
+    for d in ("briefs", "builds", "designs"):
+        for f in (root / "workbench" / d).glob("*"):
+            f.unlink()
+    (root / "README.md").write_text("# P\n\n### Stage 1: Core\n\n- [x] Done thing\n\n### Stage 2: Risk page\n\n- [ ] First item\n- [ ] Second item\n")
+    todo = json.loads(get(base, "/api/state"))["todo"]
+    assert len(todo) == 1 and todo[0]["actions"][0]["action"] == "scope"
+    assert "Risk page" in todo[0]["actions"][0]["arg"] and "First item" in todo[0]["actions"][0]["arg"]
+    (root / "README.md").write_text("# P\n\n### Stage 1: Core\n\n- [x] Done thing\n")
+    todo = json.loads(get(base, "/api/state"))["todo"]
+    assert [t["actions"][0]["action"] for t in todo] == ["frame"]
+
+
 def test_the_front_end_is_served_at_the_root(server):
     _, base = server
     assert "<title>workbench</title>" in get(base, "/")

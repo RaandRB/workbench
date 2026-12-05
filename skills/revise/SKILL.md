@@ -2,7 +2,6 @@
 name: revise
 description: "Answer the user's comments on a brief, picks and questions on an audit, or questions in a build note's Open list."
 argument-hint: "[audit|questions] brief path in <root>/briefs/"
-disable-model-invocation: true
 model: sonnet
 ---
 

@@ -2,7 +2,7 @@
 name: challenger
 description: Independent challenge of one decision card's recommendation; read-only. Called by /research.
 tools: Read, Grep, Glob
-model: sonnet
+model: haiku
 ---
 
 Paths `<root>/...` are in the workbench folder; the caller's prompt names it. If it does not, ask the caller rather than guessing `workbench`.

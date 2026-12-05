@@ -1,7 +1,6 @@
 ---
 name: record
 description: "Apply what the user marked on the decisions board (.workbench/inbox.md, or pasted text) to the repo."
-disable-model-invocation: true
 model: sonnet
 ---
 

@@ -113,7 +113,7 @@ def documents(B, doc, ws) -> dict:
     for k, d in (("designs", "designs"), ("briefs", "briefs"), ("builds", "builds"), ("audits", "audits"), ("reviews", "reviews")):
         out[k] = items(folder(d))
     out["workbench"] = items(sorted(B.WB.glob("*.md")))
-    proj = [p for p in (B.ROOT / "SPEC.md", B.ROOT / "README.md", B.ROOT / "CLAUDE.md") if p.exists()]
+    proj = [p for p in (B.ROOT / "SPEC.md", B.ROOT / "README.md", B.ROOT / "AGENTS.md", B.ROOT / "CLAUDE.md") if p.exists()]
     out["project"] = items(proj)
     mp = B.map_file()
     out["map"] = items([mp]) if mp else []
@@ -339,7 +339,7 @@ def work_json(B, w, doc, allf, sessions) -> dict:
     if step is not None and (last := B.last_session(w)):
         a, sid, t = last
         step["actions"].append(dict(kind="launch", action="resume", arg=f"{a}:{w['brief']}", label=f"Reopen the {a} session",
-                                    hint=f"claude --resume {sid}"))
+                                    hint=f"{B.agent_name()} --resume {sid}"))
     return dict(name=w["name"], title=w["title"], design=w["design"], brief=w["brief"], build=w["build"], audit=w["audit"], approved=w["approved"], spec=w["spec"],
                 comments=w["comments"], thread=w["thread"], audit_comments=w["audit_comments"], audit_thread=w["audit_thread"], cards=[c for c in w["ids"] if c in {d["id"] for d in doc["decisions"]}],
                 nodes=nodes, built=built, n_parts=n_parts, plan=plan, step=step, sessions=mine, parts=parts_json(B, w, doc), audits=ad,
@@ -369,7 +369,7 @@ def phase_of(B, doc, ws, stages) -> list:
     unapproved = [w for w in ws if not w["brief"] or not w["approved"]]
     building = [w for w in live if w["approved"]]
     closing = [w for w in ws if w["build"] and not w["spec"] and (B.part_count(w)[0] == B.part_count(w)[1])]
-    cur = ("frame" if not framed else "decide" if drafts or openc else "plan" if unapproved else "build" if building else "decide")
+    cur = ("frame" if not framed else "decide" if drafts or openc else "plan" if unapproved else "build" if building else "close" if closing else "")
     line = {
         "frame": "Done once per project." if framed else "Not yet: purpose, stages and the first questions.",
         "decide": f"{drafts} proposed, {openc} open, {sum(c.get('status') == 'decided' for c in cards)} decided" if cards else "No questions yet.",
@@ -409,8 +409,16 @@ def todo_json(B, doc, works, stages, sessions) -> list:
     if undesigned and not drafts and not opened and not any(w["step"] for w in works):
         out.append(dict(need="start", title=f"{len(undesigned)} decided card{'s' if len(undesigned) != 1 else ''} not in any design yet", say="Claude plans where each piece goes, and an independent agent reviews the plan.",
                         ids=undesigned, actions=[L("design", "Write the design", " ".join(undesigned), True)]))
-    if not out and real and all(i["done"] for s in real for i in s["items"]):
-        out.append(dict(need="start", title="Every stage is done", say="Frame the next one: what it is for, its items and its first questions.", actions=[L("frame", "Frame a stage", "", True)]))
+    if not out and not sessions:                       # nothing waits and nothing runs: always offer the one next step
+        nxt = next((s for s in real if s["items"] and not all(i["done"] for i in s["items"])), None)
+        if nxt:
+            todo = [i["text"] for i in nxt["items"] if not i["done"]]
+            area = re.sub(r"[^\w .,:/'?()+=-]", " ", nxt["title"] + ": " + "; ".join(todo))
+            area = re.sub(r" {2,}", " ", area)[:400].rstrip()
+            out.append(dict(need="start", title=f"Next stage: {nxt['title']}", say=f"{len(todo)} of its {len(nxt['items'])} items are not done and no question or piece of work covers them yet. A scope session turns them into the questions to decide.",
+                            actions=[L("scope", "Scope this stage", area, True)]))
+        elif real:
+            out.append(dict(need="start", title="Every stage is done", say="Frame the next one: what it is for, its items and its first questions.", actions=[L("frame", "Frame a new stage", "", True)]))
     return out
 
 

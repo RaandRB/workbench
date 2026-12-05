@@ -73,6 +73,20 @@ export async function rich(html) {
   return restore(t, keep);
 }
 export const richEl = (html, tag = "div") => { const e = h(tag, { class: "rich" }); rich(html || "").then(x => { e.innerHTML = x; }); return e; };
+export const mdEl = (text, from = "") => {
+  const e = h("div", { class: "md" });
+  mdHtml(text || "").then(html => {
+    e.innerHTML = html;
+    e.querySelectorAll("a[href]").forEach(a => fixLink(a, from));
+    e.querySelectorAll("img[src]").forEach(i => { const s = i.getAttribute("src"); if (!/^(https?:|data:|\/)/.test(s)) i.src = "/raw/" + norm(dirOf(from) + s); });
+    e.querySelectorAll("table").forEach(t => { const w = h("div", { class: "table-wrap" }); t.replaceWith(w); w.append(t); });
+    drawMermaid(e);
+  }).catch(() => {
+    e.className = "pre";
+    e.textContent = text || "";
+  });
+  return e;
+};
 
 // ---- links inside documents go to the reader
 function norm(p) { const o = []; for (const s of p.split("/")) { if (s === "..") o.pop(); else if (s && s !== ".") o.push(s); } return o.join("/"); }
@@ -114,6 +128,7 @@ export async function docView(path, at, host, opts = {}) {
       if (e.tagName === "H2" || e.tagName === "H3") toc.push([e.tagName === "H2" ? 2 : 3, e.textContent, n]);
     });
     m.querySelectorAll("img[src]").forEach(i => { const s = i.getAttribute("src"); if (!/^(https?:|data:|\/)/.test(s)) i.src = "/raw/" + norm(dirOf(d.path) + s); });
+    m.querySelectorAll("table").forEach(t => { const w = h("div", { class: "table-wrap" }); t.replaceWith(w); w.append(t); });
     m.addEventListener("click", e => { const a = e.target.closest("a[data-frag]"); if (a) { e.preventDefault(); jump(a.dataset.frag); } });
     body.append(m);
   } else {
@@ -138,13 +153,66 @@ async function drawMermaid(root) {
   try {
     const M = await mermaid();
     const dark = document.documentElement.dataset.theme === "dark";
-    M.initialize({ startOnLoad: false, theme: dark ? "dark" : "neutral", securityLevel: "strict", fontFamily: "IBM Plex Sans, sans-serif" });
+    const noMax = { useMaxWidth: false };
+    M.initialize({
+      startOnLoad: false,
+      theme: dark ? "dark" : "neutral",
+      securityLevel: "strict",
+      fontFamily: "IBM Plex Sans, sans-serif",
+      themeVariables: { fontSize: "15px" },
+      flowchart: noMax, sequence: noMax, state: noMax, class: noMax, er: noMax
+    });
     for (const [i, c] of blocks.entries()) {
       const pre = c.parentElement;
-      try { const { svg } = await M.render("mm" + Date.now() + i, c.textContent); const box = h("div", { class: "mermaid-out" }); box.innerHTML = svg; pre.replaceWith(box); }
+      try {
+        const { svg } = await M.render("mm" + Date.now() + i, c.textContent);
+        const scroll = h("div", { class: "mermaid-scroll" });
+        scroll.innerHTML = svg;
+        const btn = h("button", { type: "button", class: "btn small mm-expand", title: "Expand diagram", onclick: () => openDiagram(scroll.innerHTML) }, "Expand");
+        const box = h("div", { class: "mermaid-out" }, btn, scroll);
+        scroll.addEventListener("dblclick", () => openDiagram(scroll.innerHTML));
+        pre.replaceWith(box);
+      }
       catch { pre.classList.add("mermaid-bad"); }
     }
   } catch { /* offline: the source stays as a code block */ }
+}
+function openDiagram(svgHtml) {
+  const stage = h("div", { class: "mm-stage" });
+  stage.innerHTML = svgHtml;
+  const svg = stage.querySelector("svg");
+  if (!svg) return;
+  const vb = svg.viewBox?.baseVal;
+  const natW = (vb && vb.width) || parseFloat(svg.getAttribute("width")) || svg.getBoundingClientRect().width || 800;
+  const natH = (vb && vb.height) || parseFloat(svg.getAttribute("height")) || svg.getBoundingClientRect().height || 400;
+  let zoom = 1;
+  const pct = h("span", { class: "mono muted mm-pct" });
+  const apply = z => {
+    zoom = Math.min(3, Math.max(0.25, z));
+    svg.style.width = Math.round(natW * zoom) + "px";
+    svg.style.height = Math.round(natH * zoom) + "px";
+    pct.textContent = Math.round(zoom * 100) + "%";
+  };
+  const fit = () => {
+    const r = stage.getBoundingClientRect();
+    if (!r.width || !r.height) return;
+    apply(Math.min(1.5, (r.width - 48) / natW, (r.height - 48) / natH));
+  };
+  const dlg = h("dialog", { class: "mm-dlg" },
+    h("div", { class: "mm-bar" },
+      h("div", { class: "actions" },
+        h("button", { type: "button", class: "btn small", onclick: () => apply(zoom - 0.2) }, "−"),
+        pct,
+        h("button", { type: "button", class: "btn small", onclick: () => apply(zoom + 0.2) }, "+"),
+        h("button", { type: "button", class: "btn small", onclick: fit }, "Fit"),
+        h("button", { type: "button", class: "btn small", onclick: () => apply(1) }, "100%")),
+      h("button", { type: "button", class: "btn small", onclick: () => dlg.close() }, "Close")),
+    stage);
+  dlg.addEventListener("close", () => dlg.remove());
+  dlg.addEventListener("click", e => { if (e.target === dlg) dlg.close(); });
+  document.body.append(dlg);
+  dlg.showModal();
+  requestAnimationFrame(fit);
 }
 function wireFrame(f) {
   try {

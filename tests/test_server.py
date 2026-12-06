@@ -145,3 +145,27 @@ def test_documents_outside_the_project_are_refused(server):
     for p in ("/etc/passwd", "../../etc/passwd"):
         with pytest.raises(urllib.error.HTTPError):
             get(base, "/api/doc?path=" + p)
+
+
+def test_bare_string_and_dict_links_do_not_break_state(server):
+    root, base = server
+    (root / "workbench" / "notes").mkdir(exist_ok=True)
+    (root / "workbench" / "notes" / "2026-12-06-topic.md").write_text("# Topic\n")
+    (root / "workbench" / "decisions.yaml").write_text(
+        "board: {root: workbench}\n"
+        "groups: [{id: a, prefix: A, title: Curves}]\n"
+        "decisions:\n"
+        "  - id: A1\n"
+        "    group: a\n"
+        "    status: open\n"
+        "    title: Bare link card\n"
+        "    links:\n"
+        "      - /doc/workbench/notes/2026-12-06-topic.md\n"
+        "      - {label: Dict note, url: /doc/workbench/notes/2026-12-06-topic.md}\n"
+        "      - ['Pair note', '/doc/workbench/notes/2026-12-06-topic.md']\n"
+    )
+    st = json.loads(get(base, "/api/state"))
+    cards = {c["id"]: c for c in st["cards"]}
+    assert "A1" in cards
+    assert [l["title"] for l in cards["A1"]["links"]] == ["2026-12-06-topic", "Dict note", "Pair note"]
+    assert all(l["explainer"] for l in cards["A1"]["links"])

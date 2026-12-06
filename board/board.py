@@ -532,7 +532,7 @@ def card_trails(doc) -> dict:
                           options=[[str(o.get("key", "")), str(o.get("label", "")), str(o.get("what", ""))] for o in d.get("options") or []], rec=str(d.get("rec", "")),
                           why=texty(d.get("why", "")), depends=d.get("depends", []), by=[],
                           code=[[f, s] for f, s in cs.items() if not is_test(f)], tests=sorted(f for f in cs if is_test(f)),
-                          parts=[], audit=[], later=[], explain=[[plain(t), u] for t, u in d.get("links", []) if is_explainer(u)])
+                          parts=[], audit=[], later=[], explain=[[plain(t), u] for t, u in card_links(d) if is_explainer(u)])
     for d in cards:
         for x in d.get("depends", []):
             if x in T:
@@ -786,11 +786,27 @@ def is_explainer(u: str) -> bool:
     return u.endswith(".html") or f"{wbrel()}/notes/" in u
 
 
+def card_links(d) -> list[tuple[str, str]]:
+    """Normalise a card's links to (label, url) pairs; accepts [label, url], {label/title, url/href}, or bare url strings."""
+    out = []
+    for item in d.get("links") or []:
+        if isinstance(item, (list, tuple)) and len(item) >= 2:
+            out.append((str(item[0]), str(item[1])))
+        elif isinstance(item, dict) and (item.get("url") or item.get("href")):
+            u = str(item.get("url") or item.get("href"))
+            t = str(item.get("label") or item.get("title") or Path(u.split("#")[0]).stem or u)
+            out.append((t, u))
+        elif isinstance(item, str) and item.strip():
+            u = item.strip()
+            out.append((Path(u.split("#")[0]).stem or u, u))
+    return out
+
+
 def explains(doc) -> dict:
     """Page file name -> ids of the cards that link it."""
     out = {}
     for d in doc["decisions"]:
-        for _, u in d.get("links", []):
+        for _, u in card_links(d):
             if is_explainer(u):
                 out.setdefault(Path(u.split("#")[0]).name, []).append(d["id"])
     return {k: sorted(set(v), key=v.index) for k, v in out.items()}

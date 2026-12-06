@@ -185,12 +185,9 @@ def cards_json(B, doc, trails, ws) -> list:
     out = []
     for d in doc["decisions"]:
         links = []
-        for item in d.get("links") or []:
-            if not isinstance(item, (list, tuple)) or len(item) < 2:
-                continue
-            t, u = item[0], item[1]
+        for t, u in B.card_links(d):
             path, frag = link_target(B, u)
-            links.append(dict(title=B.plain(t), url=str(u), path=path, frag=frag, explainer=B.is_explainer(str(u))))
+            links.append(dict(title=B.plain(t), url=u, path=path, frag=frag, explainer=B.is_explainer(u)))
         caps = d.get("fig_caps") or []
         figs = [dict(caption=caps[i] if i < len(caps) else "", **figure(B, p)) for i, p in enumerate(d.get("figs") or [])]
         tr = trails.get(d["id"], {})

@@ -177,6 +177,12 @@ def figure(B, p: str) -> dict:
     return dict(src=f"/raw/{p}")
 
 
+def _as_list(v) -> list:
+    if not v:
+        return []
+    return [v] if isinstance(v, str) else list(v)
+
+
 def cards_json(B, doc, trails, ws) -> list:
     feeds: dict[str, list[str]] = {}
     for d in doc["decisions"]:
@@ -193,11 +199,11 @@ def cards_json(B, doc, trails, ws) -> list:
         tr = trails.get(d["id"], {})
         out.append(dict(
             id=d["id"], title=d.get("title", ""), name=B.plain(d.get("title", "")), question=d.get("question", ""), why=d.get("why", ""),
-            context=d.get("context") or [], options=[dict(key=str(o.get("key")), label=o.get("label", ""), what=o.get("what", ""), leads_to=o.get("leads_to", "")) for o in d.get("options") or []],
-            rec=str(d.get("rec", "")), rec_why=d.get("rec_why", ""), challenge=d.get("challenge") or [], stakes=d.get("stakes", "judgment"),
+            context=_as_list(d.get("context")), options=[dict(key=str(o.get("key")), label=o.get("label", ""), what=o.get("what", ""), leads_to=o.get("leads_to", "")) for o in d.get("options") or []],
+            rec=str(d.get("rec", "")), rec_why=d.get("rec_why", ""), challenge=_as_list(d.get("challenge")), stakes=d.get("stakes", "judgment"),
             status=d.get("status", "open"), kept=bool(d.get("kept")), choice=B.choice_text(d) if d.get("choice") else "", group=d.get("group"),
-            depends=d.get("depends") or [], feeds=feeds.get(d["id"], []), links=links, figs=figs, rev=d.get("rev", 1),
-            supersedes=d.get("supersedes") or [], touches=d.get("touches") or [],
+            depends=_as_list(d.get("depends")), feeds=feeds.get(d["id"], []), links=links, figs=figs, rev=d.get("rev", 1),
+            supersedes=_as_list(d.get("supersedes")), touches=_as_list(d.get("touches")),
             trail=dict(code=tr.get("code", []), tests=tr.get("tests", []), parts=tr.get("parts", []), audit=tr.get("audit", []), later=tr.get("later", []))))
     return out
 

@@ -159,6 +159,8 @@ def test_bare_string_and_dict_links_do_not_break_state(server):
         "    group: a\n"
         "    status: open\n"
         "    title: Bare link card\n"
+        "    context: Single string context\n"
+        "    challenge: Single string challenge\n"
         "    links:\n"
         "      - /doc/workbench/notes/2026-12-06-topic.md\n"
         "      - {label: Dict note, url: /doc/workbench/notes/2026-12-06-topic.md}\n"
@@ -169,3 +171,5 @@ def test_bare_string_and_dict_links_do_not_break_state(server):
     assert "A1" in cards
     assert [l["title"] for l in cards["A1"]["links"]] == ["2026-12-06-topic", "Dict note", "Pair note"]
     assert all(l["explainer"] for l in cards["A1"]["links"])
+    assert cards["A1"]["context"] == ["Single string context"]
+    assert cards["A1"]["challenge"] == ["Single string challenge"]
